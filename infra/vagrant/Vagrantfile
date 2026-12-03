@@ -1,0 +1,235 @@
+# -*- mode: ruby -*-
+# Kubernetes Playground 로컬 개발 환경
+# Ubuntu 22.04 / Kubernetes 1.36 / containerd 2.x / Calico 3.33
+# VirtualBox 및 vagrant-disksize 플러그인 필요
+
+# 클러스터 공통 설정
+K8S_MINOR = "v1.36"
+CALICO_VER = "v3.33.0"
+METRICS_VER = "v0.8.1"
+MASTER_IP = "192.168.56.30"
+POD_CIDR = "10.244.0.0/16"  # Pod IP 대역
+JOIN_TOKEN = "abcdef.0123456789abcdef"  # 클러스터 가입용 부트스트랩 토큰
+
+# 노드별 VM 사양 및 네트워크 설정
+NODES = [
+  { name: "master-node",  host: "k8s-master",  ip: "192.168.56.30", cpus: 2, memory: 2048, role: "master" },
+  { name: "worker-node1", host: "k8s-worker1", ip: "192.168.56.31", cpus: 3, memory: 4096, role: "worker" },
+  { name: "worker-node2", host: "k8s-worker2", ip: "192.168.56.32", cpus: 3, memory: 4096, role: "worker" },
+].freeze
+
+# 노드 공통 환경 설정
+INSTALL_COMMON = <<-'SHELL'
+set -euo pipefail
+NODE_IP="$1"
+K8S_MINOR="$2"
+export DEBIAN_FRONTEND=noninteractive
+
+# 1. 로그 시간대 통일 및 노드 IP-호스트명 매핑
+timedatectl set-timezone Asia/Seoul
+if ! grep -q '^192\.168\.56\.30[[:space:]]' /etc/hosts; then
+  cat <<'EOF' >> /etc/hosts
+192.168.56.30 k8s-master
+192.168.56.31 k8s-worker1
+192.168.56.32 k8s-worker2
+EOF
+fi
+
+# 2. Swap 비활성화
+swapoff -a
+sed -i '/^[[:space:]]*#/! { /[[:space:]]swap[[:space:]]/ s/^/#/; }' /etc/fstab
+
+# 3. 컨테이너 실행 및 Pod 통신을 위한 커널 설정
+cat <<'EOF' > /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+modprobe overlay
+modprobe br_netfilter
+cat <<'EOF' > /etc/sysctl.d/k8s.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+sysctl --system > /dev/null
+
+# 4. 컨테이너 런타임(containerd) 설치
+apt-get update
+apt-get install -y ca-certificates curl gpg apt-transport-https python3-yaml
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL --retry 3 https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
+apt-get update
+if ! dpkg-query -W -f='${Status}' containerd.io 2>/dev/null | grep -q 'install ok installed'; then
+  # containerd 2.x 중 최신 버전 선택 (상위 메이저 버전 설치 방지)
+  CT_PKG=$(apt-cache madison containerd.io | awk '$3 ~ /^([0-9]+:)?2\./ && !found {print $3; found=1}')
+  if [[ -z "$CT_PKG" ]]; then echo 'ERROR: containerd 2.x package not found'; exit 1; fi
+  apt-get install -y "containerd.io=${CT_PKG}"
+fi
+CT_VER=$(containerd --version | awk '{print $3}')
+echo "containerd: ${CT_VER}"
+if [[ "${CT_VER#v}" != 2.* ]]; then echo 'ERROR: this project requires containerd 2.x'; exit 1; fi
+apt-mark hold containerd.io
+
+# containerd 설정 및 서비스 활성화
+if [[ ! -f /etc/containerd/.playground-configured ]]; then
+  mkdir -p /etc/containerd
+  containerd config default > /etc/containerd/config.toml
+  sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
+  grep -q 'SystemdCgroup = true' /etc/containerd/config.toml
+  systemctl enable --now containerd
+  systemctl restart containerd
+  touch /etc/containerd/.playground-configured
+fi
+systemctl enable --now containerd
+
+# 5. kubelet, kubeadm, kubectl 설치 
+curl -fsSL --retry 3 "https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/deb/Release.key" | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+chmod a+r /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${K8S_MINOR}/deb/ /" > /etc/apt/sources.list.d/kubernetes.list
+apt-get update
+# 재실행 시 기존에 설치된 패키지 버전 유지
+for pkg in kubelet kubeadm kubectl; do
+  if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
+    apt-get install -y "$pkg"
+  fi
+  installed=$(dpkg-query -W -f='${Version}' "$pkg")
+  if [[ "$installed" != "${K8S_MINOR#v}."* ]]; then
+    echo "ERROR: $pkg $installed does not match $K8S_MINOR"; exit 1
+  fi
+done
+apt-mark hold kubelet kubeadm kubectl
+
+# 6. kubelet의 노드 IP를 내부 통신용 IP로 지정
+echo "KUBELET_EXTRA_ARGS=--node-ip=${NODE_IP}" > /etc/default/kubelet
+systemctl enable kubelet
+systemctl restart kubelet
+SHELL
+
+# 마스터 노드 전용 프로비저닝
+INSTALL_MASTER = <<-'SHELL'
+set -euo pipefail
+MASTER_IP="$1"
+POD_CIDR="$2"
+TOKEN="$3"
+NODE_NAME="$4"
+CALICO_VER="$5"
+METRICS_VER="$6"
+
+# 7. 클러스터 초기화
+if [[ ! -s /etc/kubernetes/admin.conf ]]; then
+  kubeadm init --apiserver-advertise-address="${MASTER_IP}" \
+    --pod-network-cidr="${POD_CIDR}" --node-name="${NODE_NAME}" \
+    --cri-socket=unix:///run/containerd/containerd.sock \
+    --token="${TOKEN}" --token-ttl=24h
+fi
+export KUBECONFIG=/etc/kubernetes/admin.conf
+kubectl get --raw='/readyz' >/dev/null
+# Bootstrap Token 만료 시 재발급
+if ! kubeadm token list | awk 'NR>1 {print $1}' | grep -Fxq "$TOKEN"; then
+  kubeadm token create "$TOKEN" --ttl=24h
+fi
+
+# 8. kubectl 접속 및 명령어 편의 기능 설정
+install -d -m 0700 /root/.kube /home/vagrant/.kube
+install -m 0600 /etc/kubernetes/admin.conf /root/.kube/config
+install -m 0600 /etc/kubernetes/admin.conf /home/vagrant/.kube/config
+chown -R vagrant:vagrant /home/vagrant/.kube
+if ! grep -Fxq 'alias k=kubectl' /home/vagrant/.bashrc; then
+  cat <<'EOF' >> /home/vagrant/.bashrc
+source <(kubectl completion bash)
+alias k=kubectl
+complete -o default -F __start_kubectl k
+EOF
+fi
+
+# 9. Calico CNI 설치 
+BASE="https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VER}/manifests"
+kubectl apply --server-side -f "${BASE}/v3_projectcalico_org.yaml"
+kubectl apply --server-side -f "${BASE}/tigera-operator.yaml"
+kubectl wait --for=condition=Established crd/installations.operator.tigera.io --timeout=180s
+curl -fsSL --retry 3 "${BASE}/custom-resources.yaml" -o /root/custom-resources.yaml
+
+# Calico 네트워크 설정
+python3 - "$POD_CIDR" <<'PY'
+import sys, yaml
+path = '/root/custom-resources.yaml'
+with open(path) as f:
+    docs = list(yaml.safe_load_all(f))
+installation = next(d for d in docs if d and d.get('kind') == 'Installation')
+network = installation.setdefault('spec', {}).setdefault('calicoNetwork', {})
+network['nodeAddressAutodetectionV4'] = {'kubernetes': 'NodeInternalIP'}
+network['ipPools'][0]['cidr'] = sys.argv[1]
+with open(path, 'w') as f:
+    yaml.safe_dump_all([d for d in docs if d], f, sort_keys=False)
+PY
+
+success=false
+for i in $(seq 1 30); do
+  if kubectl apply --server-side -f /root/custom-resources.yaml; then
+    success=true
+    break
+  fi
+  echo "Waiting for Calico API resources (${i}/30)"
+  sleep 10
+done
+if [[ "$success" != true ]]; then echo 'ERROR: Calico installation failed'; exit 1; fi
+
+# 10. Metrics Server 설치 
+kubectl apply -f "https://github.com/kubernetes-sigs/metrics-server/releases/download/${METRICS_VER}/components.yaml"
+if ! kubectl -n kube-system get deployment metrics-server -o jsonpath='{.spec.template.spec.containers[0].args}' | grep -q -- '--kubelet-insecure-tls'; then
+  kubectl -n kube-system patch deployment metrics-server --type=json \
+    -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+fi
+echo 'Master provisioned. Check cluster readiness after workers join.'
+SHELL
+
+# 워커 노드 전용 프로비저닝
+JOIN_WORKER = <<-'SHELL'
+set -euo pipefail
+MASTER_IP="$1"
+TOKEN="$2"
+NODE_NAME="$3"
+
+if [[ -s /etc/kubernetes/kubelet.conf ]]; then
+  echo 'Worker already joined; skipping kubeadm join.'
+  exit 0
+fi
+# 로컬 실습용 고정 토큰 사용 및 CA 해시 검증 생략
+kubeadm join "${MASTER_IP}:6443" --token="${TOKEN}" \
+  --discovery-token-unsafe-skip-ca-verification \
+  --cri-socket=unix:///run/containerd/containerd.sock \
+  --node-name="${NODE_NAME}"
+SHELL
+
+# VM 생성 및 노드별 프로비저닝 설정
+Vagrant.configure("2") do |config|
+  config.vm.boot_timeout = 900
+  config.vm.box = "ubuntu/jammy64"
+  config.disksize.size = "30GB"
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  NODES.each do |n|
+    config.vm.define n[:name] do |node|
+      node.vm.hostname = n[:host]
+      node.vm.network "private_network", ip: n[:ip]
+      node.vm.provider :virtualbox do |vb|
+        vb.name = n[:name]
+        vb.cpus = n[:cpus]
+        vb.memory = n[:memory]
+      end
+      # 모든 노드 공통 프로비저닝
+      node.vm.provision :shell, privileged: true,
+        args: [n[:ip], K8S_MINOR], inline: INSTALL_COMMON
+      # 노드별 프로비저닝
+      if n[:role] == "master"
+        node.vm.provision :shell, privileged: true,
+          args: [MASTER_IP, POD_CIDR, JOIN_TOKEN, n[:host], CALICO_VER, METRICS_VER], inline: INSTALL_MASTER
+      else
+        node.vm.provision :shell, privileged: true,
+          args: [MASTER_IP, JOIN_TOKEN, n[:host]], inline: JOIN_WORKER
+      end
+    end
+  end
+end

@@ -32,7 +32,8 @@ spec:
             userData: |
               #cloud-config
               hostname: practice-master
-              user: ubuntu
+              users:
+                - default
               ssh_pwauth: false
               ssh_authorized_keys:
                 - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItdrXyQTdx4hO3TN+vbwZQdggUREujNhXShKzbXTlsP ubuntu@k8s-master
@@ -71,7 +72,8 @@ spec:
             userData: |
               #cloud-config
               hostname: practice-worker
-              user: ubuntu
+              users:
+                - default
               ssh_pwauth: false
               ssh_authorized_keys:
                 - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItdrXyQTdx4hO3TN+vbwZQdggUREujNhXShKzbXTlsP ubuntu@k8s-master

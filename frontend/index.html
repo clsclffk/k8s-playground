@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>K8s Playground</title>
+
+    <link rel="stylesheet"
+          href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css">
+
+    <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js"></script>
+
+    <style>
+        body {
+            background: #181818;
+            color: #e5e5e5;
+            font-family: Arial, sans-serif;
+            margin: 0;
+            padding: 32px;
+        }
+
+        h1 {
+            font-size: 28px;
+            margin-bottom: 24px;
+        }
+
+        p {
+            font-size: 15px;
+            line-height: 1.7;
+        }
+
+        #status {
+            margin: 24px 0;
+            color: #a3a3a3;
+            font-size: 14px;
+        }
+
+        .tabs {
+            display: flex;
+            border-bottom: 1px solid #444;
+        }
+
+        .tab {
+            background: transparent;
+            color: #999;
+            border: none;
+            padding: 12px 24px;
+            font-size: 14px;
+            cursor: pointer;
+        }
+
+        .tab.active {
+            color: white;
+            border-bottom: 2px solid white;
+        }
+
+        .terminal {
+            background: black;
+            padding: 12px;
+        }
+
+        .hidden {
+            display: none;
+        }
+    </style>
+</head>
+
+<body>
+
+    <h1>K8s Playground</h1>
+
+    <p>
+        This playground provides a Kubernetes cluster
+        running on two Ubuntu virtual machines.
+    </p>
+
+    <p>
+        You have access to a Kubeadm cluster with one
+        control plane node and one worker node,
+        each with 2 vCPUs and 4 GiB of memory.
+    </p>
+
+    <div id="status">
+        Preparing your Kubernetes environment...
+    </div>
+
+    <div class="tabs">
+        <button class="tab active" data-node="master">
+            Control Plane
+        </button>
+
+        <button class="tab" data-node="worker">
+            Worker
+        </button>
+    </div>
+
+    <div id="master-terminal" class="terminal"></div>
+    <div id="worker-terminal" class="terminal hidden"></div>
+
+    <script src="/static/terminal.js"></script>
+
+</body>
+</html>

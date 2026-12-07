@@ -1,0 +1,77 @@
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: practice-master
+  namespace: user-a
+spec:
+  runStrategy: Always
+  template:
+    spec:
+      nodeSelector:
+        workload: vm
+      domain:
+        cpu:
+          cores: 2
+        resources:
+          requests:
+            memory: 4Gi
+        devices:
+          disks:
+            - name: rootdisk
+              disk:
+                bus: virtio
+            - name: cloudinitdisk
+              disk:
+                bus: virtio
+      volumes:
+        - name: rootdisk
+          containerDisk:
+            image: docker.io/clsclffk/playground-ubuntu:0.2
+        - name: cloudinitdisk
+          cloudInitNoCloud:
+            userData: |
+              #cloud-config
+              hostname: practice-master
+              user: ubuntu
+              ssh_pwauth: false
+              ssh_authorized_keys:
+                - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItdrXyQTdx4hO3TN+vbwZQdggUREujNhXShKzbXTlsP ubuntu@k8s-master
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: practice-worker
+  namespace: user-a
+spec:
+  runStrategy: Always
+  template:
+    spec:
+      nodeSelector:
+        workload: vm
+      domain:
+        cpu:
+          cores: 2
+        resources:
+          requests:
+            memory: 4Gi
+        devices:
+          disks:
+            - name: rootdisk
+              disk:
+                bus: virtio
+            - name: cloudinitdisk
+              disk:
+                bus: virtio
+      volumes:
+        - name: rootdisk
+          containerDisk:
+            image: docker.io/clsclffk/playground-ubuntu:0.2
+        - name: cloudinitdisk
+          cloudInitNoCloud:
+            userData: |
+              #cloud-config
+              hostname: practice-worker
+              user: ubuntu
+              ssh_pwauth: false
+              ssh_authorized_keys:
+                - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItdrXyQTdx4hO3TN+vbwZQdggUREujNhXShKzbXTlsP ubuntu@k8s-master

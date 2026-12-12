@@ -1,0 +1,107 @@
+"""
+웹 터미널 연결 및 실습 환경 삭제 테스트
+
+- 마지막 WebSocket 연결이 끊기면 실습 환경 삭제
+- SSH 접속 실패 시 실습 환경 유지
+- Worker가 뒤늦게 연결되는 경우 실습 환경 유지
+- 연결 종료와 삭제 요청이 겹치는 경우 중복 삭제 방지
+"""
+
+import asyncio
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, Mock, patch
+
+import main
+import terminal
+
+
+class TerminalTests(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # 테스트에서는 별도 스레드를 만들지 않고 다른 비동기 작업에 실행 기회만 제공
+        async def run_mock(func, *args, **kwargs):
+            await asyncio.sleep(0)
+            return func(*args, **kwargs)
+
+        self.enterContext(patch.object(asyncio, "to_thread", run_mock))
+        self.manager = Mock(MASTER_NAME="master", WORKER_NAME="worker")
+        self.manager.get_lab_phase.return_value = "active"
+        self.manager.delete_lab.side_effect = self.mark_deleting
+        self.manager.wait_for_vm.return_value = "ip"
+        channel = self.manager.connect_ssh.return_value.invoke_shell.return_value
+        channel.recv_ready.return_value = False
+        channel.closed = False
+        channel.exit_status_ready.return_value = False
+        for module in (terminal, main):
+            self.enterContext(
+                patch.object(module, "LabManager", return_value=self.manager)
+            )
+        self.enterContext(patch.object(terminal, "INITIAL_CONNECT_GRACE", 0.05))
+
+    def mark_deleting(self, namespace):
+        self.manager.get_lab_phase.return_value = "deleting"
+
+    # 실제 브라우저 없이 WebSocket 연결 및 종료 재현
+    async def connect(self, node):
+        started = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def receive():
+            started.set()
+            await closed.wait()
+            raise terminal.WebSocketDisconnect()
+
+        ws = AsyncMock()
+        ws.receive_text.side_effect = receive
+        task = asyncio.create_task(terminal.terminal(ws, "lab-test", node))
+        await asyncio.wait_for(started.wait(), 2)
+
+        async def disconnect():
+            closed.set()
+            await task
+
+        return disconnect
+
+    # Master와 Worker 연결이 모두 끊어져야 실습 환경 삭제
+    async def test_last_connection(self):
+        master = await self.connect("master")
+        worker = await self.connect("worker")
+        self.manager.mark_connected.assert_called_once_with("lab-test")
+        await master()
+        self.manager.delete_lab.assert_not_called()
+        await worker()
+        self.manager.delete_lab.assert_called_once_with("lab-test")
+        self.assertNotIn("lab-test", terminal.active_connections)
+
+    # SSH 접속 실패 시 연결 기록만 정리
+    async def test_failed_setup(self):
+        self.manager.connect_ssh.side_effect = OSError()
+        await terminal.terminal(AsyncMock(), "lab-test", "master")
+        self.manager.mark_connected.assert_not_called()
+        self.manager.delete_lab.assert_not_called()
+        self.assertNotIn("lab-test", terminal.active_connections)
+
+    # Master 연결이 끊어진 직후 Worker가 뒤늦게 연결되는 경우
+    async def test_late_worker(self):
+        master = await self.connect("master")
+        closing = asyncio.create_task(master())
+        while terminal.active_connections.get("lab-test"):
+            await asyncio.sleep(0)
+        worker = await self.connect("worker")
+        await closing
+        self.manager.delete_lab.assert_not_called()
+        await worker()
+        self.manager.delete_lab.assert_called_once_with("lab-test")
+
+    # 두 터미널 연결 종료와 API 삭제 요청이 동시에 발생하는 경우
+    async def test_delete_race(self):
+        master = await self.connect("master")
+        worker = await self.connect("worker")
+        await asyncio.gather(master(), worker(), main.delete_lab("lab-test"))
+        self.manager.delete_lab.assert_called_once_with("lab-test")
+
+    # 연결 종료로 삭제를 요청한 뒤 API로 다시 삭제를 요청하는 경우
+    async def test_api_after_disconnect(self):
+        master = await self.connect("master")
+        await master()
+        await main.delete_lab("lab-test")
+        self.manager.delete_lab.assert_called_once_with("lab-test")

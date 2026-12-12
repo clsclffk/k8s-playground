@@ -1,8 +1,19 @@
+"""
+FastAPI 애플리케이션 진입점
+
+- 사용자가 웹에 접속하면 프론트엔드에서 자동으로 실습 환경 생성 요청
+- 사용자별 Kubernetes 클러스터 생성 함수 호출
+"""
+
+import asyncio
+from contextlib import asynccontextmanager, suppress
+
 from fastapi import FastAPI, HTTPException
 from kubernetes.client.exceptions import ApiException
 
+from cleanup import cleanup_loop
 from lab_manager import LabManager
-from terminal import router as terminal_router
+from terminal import request_lab_deletion, router as terminal_router
 
 from pathlib import Path
 from uuid import uuid4
@@ -10,17 +21,32 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
 
-app = FastAPI(title="K8s Playground")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # 서버 시작 시 사용 시간 긑난 실습 주기적 정리
+    task = asyncio.create_task(cleanup_loop(), name="lab-ttl-cleanup")
+    try:
+        yield
+    finally:
+        # 서버 종료 시 정리 작업도 함께 종료
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="K8s Playground", lifespan=lifespan)
+
+# terminal.py에 정의한 웹 터미널 연결 경로 추가
 app.include_router(terminal_router)
 
 # 프론트엔드 디렉터리 경로
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
-# 브라우저가 정적 파일을 요청하고 가져갈 수 있도록 설정
+# 프론트엔드 정적파일 제공
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
 
 
-# 루트 경로(/) 접속 시 메인 페이지 반환
+# 웹 메인 페이지
 @app.get("/")
 def index():
     return FileResponse(FRONTEND_DIR / "index.html")
@@ -78,12 +104,17 @@ def get_lab(namespace: str):
 
 # 실습 환경 삭제
 @app.delete("/labs/{namespace}", status_code=202)
-def delete_lab(namespace: str):
-    manager = LabManager(trust_new_hosts=True)
+async def delete_lab(namespace: str):
+    manager = await asyncio.to_thread(LabManager, trust_new_hosts=True)
 
-    if namespace not in manager.list_namespaces():
+    if not await request_lab_deletion(manager, namespace):
         raise HTTPException(status_code=404, detail="Lab not found")
 
-    manager.delete_lab(namespace)
-
     return {"namespace": namespace, "status": "deleting"}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    # 10초마다 Ping을 보내고 60초 동안 Pong이 오지 않으면 연결 종료
+    uvicorn.run(app, ws_ping_interval=10, ws_ping_timeout=60)

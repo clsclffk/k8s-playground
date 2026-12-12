@@ -1,7 +1,16 @@
+"""
+사용자별 Kubernetes 실습 환경 생성 및 관리
+
+- Namespace 및 VM 2대 생성
+- SSH로 각 VM에 접속해 Kubernetes 클러스터 구축
+- 실습 환경 상태 확인 및 삭제
+"""
+
 import ipaddress
 import re
 import shlex
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import paramiko
@@ -17,6 +26,12 @@ class LabManager:
 
     MASTER_NAME = "practice-master"
     WORKER_NAME = "practice-worker"
+    CREATION_TIMEOUT = timedelta(minutes=10)
+    FIRST_CONNECTION_TIMEOUT = timedelta(minutes=10)
+    CREATING_ANNOTATION = "k8s-playground.io/creating"
+    CONNECT_BY_ANNOTATION = "k8s-playground.io/connect-by"
+    LAB_TTL = timedelta(minutes=60)
+    EXPIRY_ANNOTATION = "k8s-playground.io/expires-at"
 
     POD_CIDR = "10.244.0.0/16"
     SERVICE_CIDR = "172.20.0.0/16"
@@ -54,20 +69,64 @@ class LabManager:
     def create_namespace(self, namespace: str):
         body = client.V1Namespace(
             metadata=client.V1ObjectMeta(
-                name=namespace, labels={"managed-by": "lab-manager"}
+                name=namespace,
+                labels={"managed-by": "lab-manager"},
+                annotations={
+                    self.CREATING_ANNOTATION: "true"
+                },  # 실습 환경 생성 중임을 표시
             )
         )
 
         self.core_api.create_namespace(body=body)
         print(f"Namespace created: {namespace}")
 
-    def list_namespaces(self):
+    def record_lab_expiry(self, namespace: str):
+        ready_at = datetime.now(timezone.utc)
+        annotations = {
+            self.CREATING_ANNOTATION: None,
+            self.EXPIRY_ANNOTATION: (ready_at + self.LAB_TTL)
+            .isoformat()
+            .replace("+00:00", "Z"),
+            self.CONNECT_BY_ANNOTATION: (ready_at + self.FIRST_CONNECTION_TIMEOUT)
+            .isoformat()
+            .replace("+00:00", "Z"),
+        }
+        self.core_api.patch_namespace(
+            name=namespace, body={"metadata": {"annotations": annotations}}
+        )
+
+    def mark_connected(self, namespace: str):
+        self.core_api.patch_namespace(
+            name=namespace,
+            body={"metadata": {"annotations": {self.CONNECT_BY_ANNOTATION: None}}},
+        )
+
+    def list_lab_metadata(self):
         response = self.core_api.list_namespace(label_selector="managed-by=lab-manager")
 
-        return [ns.metadata.name for ns in response.items]
+        return [ns.metadata for ns in response.items]
+
+    def list_namespaces(self):
+        return [metadata.name for metadata in self.list_lab_metadata()]
+
+    def get_lab_phase(self, namespace: str):
+        try:
+            ns = self.core_api.read_namespace(namespace)
+        except ApiException as e:
+            if e.status == 404:
+                return None
+            raise
+
+        if (ns.metadata.labels or {}).get("managed-by") != "lab-manager":
+            return None
+        if ns.metadata.deletion_timestamp:
+            return "deleting"
+        if (ns.metadata.annotations or {}).get(self.CREATING_ANNOTATION) == "true":
+            return "creating"
+        return "active"
 
     # 사용자 실습 종료 시 Namespace를 삭제하여 VM 및 관련 리소스 정리
-    def delete_namespace(self, namespace: str):
+    def delete_namespace(self, namespace: str, *, resource_version=None):
         try:
             ns = self.core_api.read_namespace(namespace)
 
@@ -76,11 +135,15 @@ class LabManager:
 
             if labels.get("managed-by") != "lab-manager":
                 raise ValueError("Not a managed lab namespace")
+            if ns.metadata.deletion_timestamp:
+                return
 
             self.core_api.delete_namespace(
                 name=namespace,
                 body=client.V1DeleteOptions(
-                    preconditions=client.V1Preconditions(uid=ns.metadata.uid)
+                    preconditions=client.V1Preconditions(
+                        uid=ns.metadata.uid, resource_version=resource_version
+                    )
                 ),
             )
 
@@ -527,6 +590,7 @@ class LabManager:
 
             nodes = self.run_command(master_ssh, "kubectl get nodes -o wide")
 
+            self.record_lab_expiry(namespace)
             print(nodes)
             print(f"Lab environment ready: {namespace}")
 
@@ -564,5 +628,5 @@ class LabManager:
             "worker": self.get_vm_status(namespace, self.WORKER_NAME),
         }
 
-    def delete_lab(self, namespace: str):
-        self.delete_namespace(namespace)
+    def delete_lab(self, namespace: str, *, resource_version=None):
+        self.delete_namespace(namespace, resource_version=resource_version)

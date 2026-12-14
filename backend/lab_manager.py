@@ -28,6 +28,7 @@ class LabManager:
     WORKER_NAME = "practice-worker"
     CREATION_TIMEOUT = timedelta(minutes=10)
     FIRST_CONNECTION_TIMEOUT = timedelta(minutes=10)
+    PHASE_ANNOTATION = "k8s-playground.io/phase"
     CREATING_ANNOTATION = "k8s-playground.io/creating"
     CONNECT_BY_ANNOTATION = "k8s-playground.io/connect-by"
     LAB_TTL = timedelta(minutes=60)
@@ -71,29 +72,41 @@ class LabManager:
             metadata=client.V1ObjectMeta(
                 name=namespace,
                 labels={"managed-by": "lab-manager"},
-                annotations={
-                    self.CREATING_ANNOTATION: "true"
-                },  # 실습 환경 생성 중임을 표시
+                annotations={self.PHASE_ANNOTATION: "creating"},
             )
         )
 
         self.core_api.create_namespace(body=body)
         print(f"Namespace created: {namespace}")
 
-    def record_lab_expiry(self, namespace: str):
-        ready_at = datetime.now(timezone.utc)
+    # 사용자 할당 대기 중에는 실습 및 최초 연결 제한 시간을 적용하지 않음
+    def mark_lab_ready(self, namespace: str):
         annotations = {
+            self.PHASE_ANNOTATION: "ready",
             self.CREATING_ANNOTATION: None,
-            self.EXPIRY_ANNOTATION: (ready_at + self.LAB_TTL)
-            .isoformat()
-            .replace("+00:00", "Z"),
-            self.CONNECT_BY_ANNOTATION: (ready_at + self.FIRST_CONNECTION_TIMEOUT)
-            .isoformat()
-            .replace("+00:00", "Z"),
+            self.EXPIRY_ANNOTATION: None,
+            self.CONNECT_BY_ANNOTATION: None,
         }
         self.core_api.patch_namespace(
             name=namespace, body={"metadata": {"annotations": annotations}}
         )
+
+    def record_lab_expiry(self, namespace: str, *, resource_version=None):
+        assigned_at = datetime.now(timezone.utc)
+        annotations = {
+            self.CREATING_ANNOTATION: None,
+            self.PHASE_ANNOTATION: "active",
+            self.EXPIRY_ANNOTATION: (assigned_at + self.LAB_TTL)
+            .isoformat()
+            .replace("+00:00", "Z"),
+            self.CONNECT_BY_ANNOTATION: (assigned_at + self.FIRST_CONNECTION_TIMEOUT)
+            .isoformat()
+            .replace("+00:00", "Z"),
+        }
+        metadata = {"annotations": annotations}
+        if resource_version is not None:
+            metadata["resourceVersion"] = resource_version
+        self.core_api.patch_namespace(name=namespace, body={"metadata": metadata})
 
     def mark_connected(self, namespace: str):
         self.core_api.patch_namespace(
@@ -117,11 +130,21 @@ class LabManager:
                 return None
             raise
 
-        if (ns.metadata.labels or {}).get("managed-by") != "lab-manager":
+        return self.lab_phase_from_metadata(ns.metadata)
+
+    def lab_phase_from_metadata(self, metadata):
+        if (metadata.labels or {}).get("managed-by") != "lab-manager":
             return None
-        if ns.metadata.deletion_timestamp:
+        if metadata.deletion_timestamp:
             return "deleting"
-        if (ns.metadata.annotations or {}).get(self.CREATING_ANNOTATION) == "true":
+
+        annotations = metadata.annotations or {}
+        phase = annotations.get(self.PHASE_ANNOTATION)
+        if phase is not None:
+            return phase if phase in ("creating", "ready", "active") else None
+
+        # 기존 Namespace는 생성 중 표시가 없으면 이미 할당된 환경으로 처리
+        if annotations.get(self.CREATING_ANNOTATION) == "true":
             return "creating"
         return "active"
 
@@ -242,6 +265,21 @@ class LabManager:
                 return {"name": vm_name, "phase": "Pending", "interfaces": []}
             raise
 
+    # 실행 중인 VM의 IPv4 주소 확인
+    def _running_vm_ip(self, status):
+        if status["phase"] != "Running":
+            return None
+
+        for interface in status["interfaces"] or []:
+            ip = interface.get("ipAddress")
+            if ip:
+                try:
+                    if ipaddress.ip_address(ip).version == 4:
+                        return ip
+                except ValueError:
+                    continue
+        return None
+
     # vm의 IP 주소 할당될 때까지 대기
     def wait_for_vm(self, namespace: str, vm_name: str, timeout=300):
 
@@ -253,18 +291,10 @@ class LabManager:
             if status["phase"] == "Failed":
                 raise RuntimeError(f"VM failed: {vm_name}")
 
-            if status["phase"] == "Running":
-                for interface in status["interfaces"]:
-                    ip = interface.get("ipAddress")
-
-                    if ip:
-                        try:
-                            address = ipaddress.ip_address(ip)
-                            if address.version == 4:
-                                print(f"VM running: {vm_name}, {ip}")
-                                return ip
-                        except ValueError:
-                            continue
+            ip = self._running_vm_ip(status)
+            if ip:
+                print(f"VM running: {vm_name}, {ip}")
+                return ip
 
             time.sleep(5)
 
@@ -547,10 +577,50 @@ class LabManager:
         print("Lab worker joined")
 
     # ========================================
-    # 실습 환경 전체 생성
+    # 실습 환경 할당 및 생성
     # ========================================
 
-    def create_lab(self, namespace: str):
+    # 사전 생성된 실습 환경을 사용자에게 할당
+    def allocate_lab(self):
+        start = time.perf_counter()
+        try:
+            for metadata in self.list_lab_metadata():
+                if self.lab_phase_from_metadata(metadata) != "ready":
+                    continue
+                if not metadata.resource_version:
+                    continue
+
+                # 두 VM의 IP를 먼저 확인하여 접속할 수 없는 환경은 할당하지 않음
+                namespace = metadata.name
+                status = self.get_lab_status(namespace)
+                master_ip = self._running_vm_ip(status["master"])
+                worker_ip = self._running_vm_ip(status["worker"])
+                if not master_ip or not worker_ip:
+                    continue
+
+                # ready 조회 시점과 동일한 버전일 때만 상태와 시간 제한을 함께 변경
+                try:
+                    self.record_lab_expiry(
+                        namespace, resource_version=metadata.resource_version
+                    )
+                except ApiException as e:
+                    # 다른 요청이 먼저 할당했거나 Namespace가 삭제된 경우
+                    if e.status in (404, 409):
+                        return None
+                    raise
+
+                return {
+                    "namespace": namespace,
+                    "master_ip": master_ip,
+                    "worker_ip": worker_ip,
+                    "status": "ready",
+                }
+            return None
+        finally:
+            elapsed = time.perf_counter() - start
+            print(f"[TIME] Lab allocation: {elapsed:.3f}s")
+
+    def create_lab(self, namespace: str, *, prewarm: bool = False):
         total_start = time.perf_counter()
 
         # 단계별 소요 시간 출력
@@ -634,7 +704,11 @@ class LabManager:
             nodes = self.run_command(master_ssh, "kubectl get nodes -o wide")
             log_duration("Node Ready check", start)
 
-            self.record_lab_expiry(namespace)
+            # 사전 생성한 환경은 사용자 할당 전까지 ready 상태로 대기
+            if prewarm:
+                self.mark_lab_ready(namespace)
+            else:
+                self.record_lab_expiry(namespace)
             print(nodes)
             print(f"Lab environment ready: {namespace}")
 

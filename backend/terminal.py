@@ -52,7 +52,7 @@ async def request_lab_deletion(
             return False
 
         phase = await asyncio.to_thread(manager.get_lab_phase, namespace)
-        if phase in ("active", "creating"):
+        if phase in ("creating", "ready", "active"):
             options = (
                 {}
                 if resource_version is None

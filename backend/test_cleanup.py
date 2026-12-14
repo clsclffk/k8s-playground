@@ -83,10 +83,14 @@ class CleanupTests(IsolatedAsyncioTestCase):
         # 생성 중인 환경과 생성 제한 시간을 넘긴 환경
         building = lab("building", None)
         stalled = lab("stalled", None)
-        for ns in (building, stalled):
+        legacy = lab("legacy", None)
+        for ns in (building, stalled, legacy):
             ns.metadata.annotations = {LabManager.CREATING_ANNOTATION: "true"}
             ns.metadata.creation_timestamp = now - timedelta(minutes=5)
+        stalled.metadata.annotations = {LabManager.PHASE_ANNOTATION: "creating"}
         stalled.metadata.creation_timestamp = now - LabManager.CREATION_TIMEOUT
+
+        legacy.metadata.creation_timestamp = stalled.metadata.creation_timestamp
 
         waiting = lab("waiting", "2999-01-01T00:00:00Z")
         abandoned = lab("abandoned", "2999-01-01T00:00:00Z")
@@ -97,7 +101,11 @@ class CleanupTests(IsolatedAsyncioTestCase):
         for ns in (abandoned, connecting):
             ns.metadata.annotations[LabManager.CONNECT_BY_ANNOTATION] = now.isoformat()
 
-        entries = [building, stalled, waiting, abandoned, connecting, lab("ttl")]
+        ttl = lab("ttl")
+        for ns in (waiting, abandoned, connecting, ttl):
+            ns.metadata.annotations[LabManager.PHASE_ANNOTATION] = "active"
+
+        entries = [building, stalled, legacy, waiting, abandoned, connecting, ttl]
         self.api.list_namespace.return_value.items = entries
         self.api.read_namespace.side_effect = {
             ns.metadata.name: ns for ns in entries
@@ -108,13 +116,51 @@ class CleanupTests(IsolatedAsyncioTestCase):
             await cleanup.cleanup_expired_labs(self.manager)
         calls = self.api.delete_namespace.call_args_list
         self.assertEqual(
-            [c.kwargs["name"] for c in calls], ["stalled", "abandoned", "ttl"]
+            [c.kwargs["name"] for c in calls],
+            ["stalled", "legacy", "abandoned", "ttl"],
         )
+
+    async def test_ready_lab_cleanup_and_manual_deletion(self):
+        ns = lab("waiting")
+        ns.metadata.annotations[LabManager.PHASE_ANNOTATION] = "ready"
+        self.api.read_namespace.return_value = ns
+        self.api.list_namespace.return_value.items = [ns]
+
+        # 이전 만료 시간이 남아 있어도 할당 대기 중이면 자동 삭제하지 않음
+        await cleanup.cleanup_expired_labs(self.manager)
+        self.api.delete_namespace.assert_not_called()
+        await terminal.request_lab_deletion(self.manager, "waiting")
+        self.api.delete_namespace.assert_called_once()
+
+    def test_lab_phases(self):
+        ns = lab("lab-test")
+        self.api.read_namespace.return_value = ns
+        annotations = ns.metadata.annotations
+        self.assertEqual(self.manager.get_lab_phase("lab-test"), "active")
+        annotations[LabManager.CREATING_ANNOTATION] = "true"
+        self.assertEqual(self.manager.get_lab_phase("lab-test"), "creating")
+        for phase in ("creating", "ready", "active"):
+            annotations[LabManager.PHASE_ANNOTATION] = phase
+            self.assertEqual(self.manager.get_lab_phase("lab-test"), phase)
+
+        ns.metadata.deletion_timestamp = datetime.now(timezone.utc)
+        self.assertEqual(self.manager.get_lab_phase("lab-test"), "deleting")
+        ns.metadata.labels = {}
+        self.assertIsNone(self.manager.get_lab_phase("lab-test"))
 
     def test_lifecycle_annotations(self):
         self.manager.create_namespace("lab-test")
         metadata = self.api.create_namespace.call_args.kwargs["body"].metadata
-        self.assertEqual(metadata.annotations[LabManager.CREATING_ANNOTATION], "true")
+        self.assertEqual(metadata.annotations[LabManager.PHASE_ANNOTATION], "creating")
+
+        self.manager.mark_lab_ready("lab-test")
+        ready = self.api.patch_namespace.call_args.kwargs["body"]["metadata"][
+            "annotations"
+        ]
+        self.assertEqual(ready[LabManager.PHASE_ANNOTATION], "ready")
+        self.assertIsNone(ready[LabManager.EXPIRY_ANNOTATION])
+        self.assertIsNone(ready[LabManager.CONNECT_BY_ANNOTATION])
+
         # 최초 연결 제한 시간과 실습 만료 시간 계산을 위해 현재 시각 고정
         with patch("lab_manager.datetime") as clock:
             clock.now.return_value = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -122,6 +168,7 @@ class CleanupTests(IsolatedAsyncioTestCase):
         annotations = self.api.patch_namespace.call_args.kwargs["body"]["metadata"][
             "annotations"
         ]
+        self.assertEqual(annotations[LabManager.PHASE_ANNOTATION], "active")
         self.assertIsNone(annotations[LabManager.CREATING_ANNOTATION])
         self.assertEqual(
             annotations[LabManager.CONNECT_BY_ANNOTATION], "2026-01-01T00:10:00Z"
@@ -150,6 +197,7 @@ class CleanupTests(IsolatedAsyncioTestCase):
         self.api.list_namespace.side_effect = scan
         with (
             patch.object(cleanup, "LabManager", return_value=self.manager),
+            patch.object(main.warm_pool, "WARM_POOL_ENABLED", False),
             patch.object(cleanup, "CHECK_INTERVAL", 0.01),
             self.assertLogs("cleanup", level="ERROR"),
         ):

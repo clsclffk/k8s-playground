@@ -1,6 +1,9 @@
 // 생성 API 응답에서 받은 실습 환경 이름
 let namespace;
 
+let retryTimer;
+const labController = new AbortController();
+
 const status = document.getElementById("status");
 
 const terminals = {};
@@ -68,21 +71,32 @@ function connectTerminal(node) {
 }
 
 
-// 실습 환경 자동 생성
+// 실습 환경 생성 또는 할당 요청
 async function createLab() {
-    status.textContent =
-        "Preparing your Kubernetes environment...";
+    const { signal } = labController;
 
     try {
         const response = await fetch("/labs", {
-            method: "POST"
+            method: "POST",
+            signal
         });
 
-        if (!response.ok) {
+        // 할당 가능한 환경이 없으면 응답을 모두 받은 후 5초 뒤 재요청
+        if (response.status === 503) {
+            await response.text();
+            if (signal.aborted) return;
+
+            status.textContent = "실습 환경을 준비 중입니다.";
+            retryTimer = setTimeout(createLab, 5000);
+            return;
+        }
+
+        if (response.status !== 201) {
             throw new Error(`HTTP ${response.status}`);
         }
 
         const result = await response.json();
+        if (signal.aborted) return;
 
         if (result.status !== "ready") {
             throw new Error("Lab is not ready");
@@ -100,6 +114,8 @@ async function createLab() {
         terminals.master.focus();
 
     } catch (error) {
+        if (signal.aborted) return;
+
         status.textContent =
             `Failed to prepare environment: ${error.message}`;
 
@@ -133,6 +149,9 @@ document.querySelectorAll(".tab").forEach((tab) => {
 
 // 페이지 종료 시 실습 환경 삭제 요청 (best effort)
 window.addEventListener("pagehide", () => {
+    clearTimeout(retryTimer);
+    labController.abort();
+
     if (namespace) {
         fetch(`/labs/${namespace}`, {
             method: "DELETE",
@@ -147,4 +166,5 @@ window.addEventListener("pagehide", () => {
 
 
 // 페이지 접속 시 자동 실행
+status.textContent = "Preparing your Kubernetes environment...";
 createLab();

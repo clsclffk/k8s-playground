@@ -2,7 +2,7 @@
 실습 환경 자동 회수
 
 - 생성 시작 후 10분이 지나도 준비되지 않은 환경
-- 준비 완료 후 10분 동안 최초 연결이 없는 환경
+- 사용자 할당 후 10분 동안 최초 연결이 없는 환경
 - 실습 시간(60분)이 끝난 환경
 
 삭제 실패 시 다음 검사 때 재시도
@@ -43,15 +43,16 @@ async def cleanup_expired_labs(manager: LabManager):
     now = datetime.now(timezone.utc)
 
     for metadata in namespaces:
-        # 이미 삭제 중인 Namespace는 검사 대상에서 제외
-        if metadata.deletion_timestamp:
+        # 생성 중이거나 사용자에게 할당된 환경만 시간 제한 검사
+        phase = manager.lab_phase_from_metadata(metadata)
+        if phase not in ("creating", "active"):
             continue
 
         annotations = metadata.annotations or {}
 
         try:
             # 실습 환경이 생성 중이면 생성 제한 시간(10분) 확인
-            if annotations.get(manager.CREATING_ANNOTATION) == "true":
+            if phase == "creating":
                 created = metadata.creation_timestamp
 
                 # 생성 시각이 없거나 10분이 지나지 않았다면 삭제하지 않음
@@ -63,7 +64,7 @@ async def cleanup_expired_labs(manager: LabManager):
             elif _deadline_passed(annotations.get(manager.EXPIRY_ANNOTATION), now):
                 require_idle = False
 
-            # 준비 완료 후 10분 동안 WebSocket 연결이 없으면 삭제 대상
+            # 사용자 할당 후 10분 동안 WebSocket 연결이 없으면 삭제 대상
             elif _deadline_passed(annotations.get(manager.CONNECT_BY_ANNOTATION), now):
                 require_idle = True
 

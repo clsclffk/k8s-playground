@@ -15,7 +15,7 @@ JOIN_TOKEN = "abcdef.0123456789abcdef"  # 클러스터 가입용 부트스트랩
 NODES = [
   { name: "master-node",  host: "k8s-master",  ip: "192.168.56.30", cpus: 2, memory: 2048, role: "master" },
   { name: "worker-node1", host: "k8s-worker1", ip: "192.168.56.31", cpus: 3, memory: 4096, role: "worker" },
-  { name: "worker-node2", host: "k8s-worker2", ip: "192.168.56.32", cpus: 3, memory: 4096, role: "worker" },
+  { name: "worker-node2", host: "k8s-worker2", ip: "192.168.56.32", cpus: 3, memory: 2048, role: "worker" },
 ].freeze
 
 # 노드 공통 환경 설정

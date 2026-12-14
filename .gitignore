@@ -1,1 +1,6 @@
 .vagrant/
+*.img
+*.qcow2
+.venv/
+
+__pycache__/

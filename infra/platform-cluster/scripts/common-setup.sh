@@ -1,63 +1,44 @@
+
 #!/bin/bash
 set -euo pipefail
 
 # 호스트 이름을 실행 인자로 받음
 NODE_NAME="${1:?호스트 이름을 입력하세요}"
-K8S_VERSION="v1.36"
+
+# VM 시각이 동기화되어도 영향을 받지 않도록 부팅 후 경과 시간(1/100초)을 사용
+log_step() {
+    local now elapsed
+    read -r now _ < /proc/uptime
+    elapsed=$((10#${now/./} - 10#${step_start/./}))
+    printf '[TIME] [%s] %s: %d.%02ds\n' "$NODE_NAME" "$1" "$((elapsed / 100))" "$((elapsed % 100))"
+    step_start=$now
+}
+
+read -r step_start _ < /proc/uptime
 
 # 호스트네임 설정
 sudo hostnamectl set-hostname "$NODE_NAME"
+log_step "Set hostname"
 
 # Swap 비활성화
 sudo swapoff -a
 sudo sed -i.bak '/^[^#].*[[:space:]]swap[[:space:]]/s/^/#/' /etc/fstab
+log_step "Disable swap"
 
-# IPv4 Forwarding 활성화
-echo "net.ipv4.ip_forward = 1" | sudo tee /etc/sysctl.d/k8s.conf
+# Golden Image에 사전 구성된 커널 설정 적용
 sudo sysctl --system
-
-# containerd 설치
-sudo apt update
-sudo apt install -y containerd
-
-# containerd 설정 디렉터리 생성
-sudo mkdir -p /etc/containerd
-
-# 기존 설정 파일 백업 및 기본 설정 생성
-if [ -f /etc/containerd/config.toml ]; then
-    sudo cp /etc/containerd/config.toml /etc/containerd/config.toml.bak
-else
-    containerd config default | sudo tee /etc/containerd/config.toml > /dev/null
-fi
-
-# cgroup 드라이버를 systemd 방식으로 설정
-sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
+log_step "Configure IPv4 forwarding"
 
 # containerd 설정 적용
 sudo systemctl enable containerd
+log_step "Enable containerd"
+
 sudo systemctl restart containerd
+log_step "Restart containerd"
 
-# Kubernetes 설치에 필요한 패키지 설치
-sudo apt install -y apt-transport-https ca-certificates curl gpg
-
-# Kubernetes GPG 키 등록
-sudo mkdir -p /etc/apt/keyrings
-
-curl -fsSL "https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/deb/Release.key" \
-    | sudo gpg --batch --yes --dearmor \
-    -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-
-# Kubernetes 공식 패키지 저장소 등록
-echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${K8S_VERSION}/deb/ /" \
-    | sudo tee /etc/apt/sources.list.d/kubernetes.list
-
-# Kubernetes 구성 요소 설치
-sudo apt update
-sudo apt install -y kubelet kubeadm kubectl
-
-# 자동 버전 업데이트 방지
-sudo apt-mark hold kubelet kubeadm kubectl
+# kubelet 활성화
 sudo systemctl enable kubelet
+log_step "Enable kubelet"
 
 # 설치 및 설정 확인
 hostname
@@ -68,5 +49,6 @@ systemctl is-active containerd
 kubeadm version
 kubelet --version
 kubectl version --client
+log_step "Verify installation and configuration"
 
 echo "Common setup completed: $NODE_NAME"

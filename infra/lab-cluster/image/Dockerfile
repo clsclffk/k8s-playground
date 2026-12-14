@@ -1,3 +1,3 @@
 FROM scratch
 
-COPY --chown=107:107 ubuntu-k8s-v2.qcow2 /disk/
+COPY --chown=107:107 ubuntu-k8s-golden.qcow2 /disk/

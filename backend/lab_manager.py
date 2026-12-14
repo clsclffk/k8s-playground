@@ -373,18 +373,32 @@ class LabManager:
             self.infra_root / "platform-cluster" / "scripts" / "common-setup.sh"
         )
 
+        def log_duration(step, start):
+            elapsed = time.perf_counter() - start
+            print(f"[TIME] [{node_name}] {step}: {elapsed:.2f}s")
+
         # cloud-init 초기 설정 완료 확인
+        start = time.perf_counter()
         self.run_command(ssh, "cloud-init status --wait --long", timeout=300)
+        log_duration("cloud-init wait", start)
 
         # 기존 공통 설치 스크립트 전송
+        start = time.perf_counter()
         self.upload_file(ssh, script_path, "/home/ubuntu/common-setup.sh")
+        log_duration("common-setup.sh upload", start)
 
         # containerd, kubeadm, kubelet, kubectl 설치
-        self.run_command(
+        start = time.perf_counter()
+        output = self.run_command(
             ssh,
             f"bash /home/ubuntu/common-setup.sh {shlex.quote(node_name)}",
             timeout=900,
         )
+
+        log_duration("common-setup.sh execution", start)
+        for line in output.splitlines():
+            if line.startswith(f"[TIME] [{node_name}] "):
+                print(line)
 
         print(f"Node setup completed: {node_name}")
 
@@ -537,6 +551,13 @@ class LabManager:
     # ========================================
 
     def create_lab(self, namespace: str):
+        total_start = time.perf_counter()
+
+        # 단계별 소요 시간 출력
+        def log_duration(step, start):
+            elapsed = time.perf_counter() - start
+            print(f"[TIME] {step}: {elapsed:.2f}s")
+
         if not re.fullmatch(r"lab-[a-z0-9]([a-z0-9-]{0,57}[a-z0-9])?", namespace):
             raise ValueError("Use a valid lab-* namespace")
 
@@ -549,39 +570,61 @@ class LabManager:
         master_ssh = None
         worker_ssh = None
 
-        # 새 Namespace 생성 실패 시 기존 환경을 건드리지 않음
+        # Namespace 생성
+        start = time.perf_counter()
         self.create_namespace(namespace)
+        log_duration("Namespace creation", start)
 
         try:
             # 1. 네트워크 격리 정책 적용
+            start = time.perf_counter()
             self.create_network_policy(namespace)
+            log_duration("NetworkPolicy creation", start)
 
             # 2. 실습용 VM 생성
+            start = time.perf_counter()
             self.create_vms(namespace)
+            log_duration("VM creation request", start)
 
             # 3. VM 실행 상태 및 IP 확인
+            start = time.perf_counter()
             master_ip = self.wait_for_vm(namespace, self.MASTER_NAME)
-
             worker_ip = self.wait_for_vm(namespace, self.WORKER_NAME)
+            log_duration("VM startup", start)
 
             # 4. SSH 접속
+            start = time.perf_counter()
             master_ssh = self.connect_ssh(master_ip)
             worker_ssh = self.connect_ssh(worker_ip)
+            log_duration("SSH connection", start)
 
-            # 5. 두 VM의 공통 환경 구축
+            # 5-1. Master VM 공통 환경 구축
+            start = time.perf_counter()
             self.setup_node(master_ssh, self.MASTER_NAME)
+            log_duration("Master node setup", start)
+
+            # 5-2. Worker VM 공통 환경 구축
+            start = time.perf_counter()
             self.setup_node(worker_ssh, self.WORKER_NAME)
+            log_duration("Worker node setup", start)
 
             # 6. 실습용 Master 초기화
+            start = time.perf_counter()
             self.init_master(master_ssh, master_ip)
+            log_duration("Master initialization", start)
 
             # 7. 실습용 Calico 설치
+            start = time.perf_counter()
             self.install_calico(master_ssh)
+            log_duration("Calico installation", start)
 
             # 8. Worker 합류
+            start = time.perf_counter()
             self.join_worker(master_ssh, worker_ssh)
+            log_duration("Worker join", start)
 
             # 9. 최종 Kubernetes 상태 확인
+            start = time.perf_counter()
             self.run_command(
                 master_ssh,
                 "kubectl wait --for=condition=Ready nodes --all --timeout=300s",
@@ -589,10 +632,14 @@ class LabManager:
             )
 
             nodes = self.run_command(master_ssh, "kubectl get nodes -o wide")
+            log_duration("Node Ready check", start)
 
             self.record_lab_expiry(namespace)
             print(nodes)
             print(f"Lab environment ready: {namespace}")
+
+            # 전체 실습 환경 생성 시간
+            log_duration("Total lab creation", total_start)
 
             return {
                 "namespace": namespace,

@@ -1,0 +1,27 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: fastapi-namespace-delete
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["namespaces"]
+        scope: Cluster
+  matchConditions:
+    - name: fastapi-service-account
+      expression: "request.userInfo.username == 'system:serviceaccount:default:fastapi'"
+  validations:
+    - expression: "oldObject != null && oldObject.metadata.name.startsWith('lab-')"
+      message: "The default/fastapi ServiceAccount may delete only namespaces whose names start with 'lab-'."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: fastapi-namespace-delete
+spec:
+  policyName: fastapi-namespace-delete
+  validationActions: [Deny]

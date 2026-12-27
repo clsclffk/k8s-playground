@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fastapi-config
+  namespace: default
+data:
+  DB_HOST: "postgresql"
+  DB_USER: "postgres"
+  WARM_POOL_ENABLED: "true"

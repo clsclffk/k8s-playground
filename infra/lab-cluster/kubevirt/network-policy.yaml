@@ -14,6 +14,12 @@ spec:
     - from:
         - ipBlock:
             cidr: 10.0.0.147/32
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: default
+          podSelector:
+            matchLabels:
+              app: fastapi
       ports:
         - protocol: TCP
           port: 22

@@ -7,6 +7,7 @@
 """
 
 import ipaddress
+import os
 import re
 import shlex
 import time
@@ -45,7 +46,10 @@ class LabManager:
 
     def __init__(self, ssh_key_path="~/.ssh/playground-vm-key", trust_new_hosts=True):
         # 기존 클러스터에서 Namespace, NetworkPolicy, VM을 관리하기 위한 준비
-        config.load_kube_config()
+        if os.getenv("KUBERNETES_SERVICE_HOST"):
+            config.load_incluster_config()
+        else:
+            config.load_kube_config()
 
         self.core_api = client.CoreV1Api()
         self.networking_api = client.NetworkingV1Api()

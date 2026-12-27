@@ -1,0 +1,17 @@
+# Only runtime inputs may enter the build context.
+**
+!backend/requirements.txt
+!backend/main.py
+!backend/cleanup.py
+!backend/db.py
+!backend/lab_manager.py
+!backend/session_manager.py
+!backend/terminal.py
+!backend/warm_pool.py
+!frontend/index.html
+!frontend/terminal.js
+!infra/lab-cluster/kubevirt/lab-vms.yaml
+!infra/lab-cluster/kubevirt/network-policy.yaml
+!infra/lab-cluster/calico/custom-resources.yaml
+!infra/lab-cluster/calico/vxlan-port.yaml
+!infra/platform-cluster/scripts/common-setup.sh

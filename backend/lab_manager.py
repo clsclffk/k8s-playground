@@ -106,12 +106,16 @@ class LabManager:
         metadata = {"annotations": annotations}
         if resource_version is not None:
             metadata["resourceVersion"] = resource_version
-        self.core_api.patch_namespace(name=namespace, body={"metadata": metadata})
+        updated = self.core_api.patch_namespace(name=namespace, body={"metadata": metadata})
+        return updated.metadata.uid
 
-    def mark_connected(self, namespace: str):
+    def mark_connected(self, namespace: str, *, resource_version=None):
+        metadata = {"annotations": {self.CONNECT_BY_ANNOTATION: None}}
+        if resource_version:
+            metadata["resourceVersion"] = resource_version
         self.core_api.patch_namespace(
             name=namespace,
-            body={"metadata": {"annotations": {self.CONNECT_BY_ANNOTATION: None}}},
+            body={"metadata": metadata},
         )
 
     def list_lab_metadata(self):
@@ -122,7 +126,7 @@ class LabManager:
     def list_namespaces(self):
         return [metadata.name for metadata in self.list_lab_metadata()]
 
-    def get_lab_phase(self, namespace: str):
+    def get_lab_metadata(self, namespace: str):
         try:
             ns = self.core_api.read_namespace(namespace)
         except ApiException as e:
@@ -130,7 +134,11 @@ class LabManager:
                 return None
             raise
 
-        return self.lab_phase_from_metadata(ns.metadata)
+        return ns.metadata
+
+    def get_lab_phase(self, namespace: str):
+        metadata = self.get_lab_metadata(namespace)
+        return self.lab_phase_from_metadata(metadata) if metadata else None
 
     def lab_phase_from_metadata(self, metadata):
         if (metadata.labels or {}).get("managed-by") != "lab-manager":
@@ -149,7 +157,7 @@ class LabManager:
         return "active"
 
     # 사용자 실습 종료 시 Namespace를 삭제하여 VM 및 관련 리소스 정리
-    def delete_namespace(self, namespace: str, *, resource_version=None):
+    def delete_namespace(self, namespace: str, *, resource_version=None, uid=None):
         try:
             ns = self.core_api.read_namespace(namespace)
 
@@ -158,6 +166,8 @@ class LabManager:
 
             if labels.get("managed-by") != "lab-manager":
                 raise ValueError("Not a managed lab namespace")
+            if uid and ns.metadata.uid != uid:
+                return
             if ns.metadata.deletion_timestamp:
                 return
 
@@ -600,7 +610,7 @@ class LabManager:
 
                 # ready 조회 시점과 동일한 버전일 때만 상태와 시간 제한을 함께 변경
                 try:
-                    self.record_lab_expiry(
+                    uid = self.record_lab_expiry(
                         namespace, resource_version=metadata.resource_version
                     )
                 except ApiException as e:
@@ -611,6 +621,7 @@ class LabManager:
 
                 return {
                     "namespace": namespace,
+                    "namespace_uid": uid,
                     "master_ip": master_ip,
                     "worker_ip": worker_ip,
                     "status": "ready",
@@ -708,7 +719,7 @@ class LabManager:
             if prewarm:
                 self.mark_lab_ready(namespace)
             else:
-                self.record_lab_expiry(namespace)
+                uid = self.record_lab_expiry(namespace)
             print(nodes)
             print(f"Lab environment ready: {namespace}")
 
@@ -717,6 +728,7 @@ class LabManager:
 
             return {
                 "namespace": namespace,
+                "namespace_uid": None if prewarm else uid,
                 "master_ip": master_ip,
                 "worker_ip": worker_ip,
                 "status": "ready",
@@ -749,5 +761,5 @@ class LabManager:
             "worker": self.get_vm_status(namespace, self.WORKER_NAME),
         }
 
-    def delete_lab(self, namespace: str, *, resource_version=None):
-        self.delete_namespace(namespace, resource_version=resource_version)
+    def delete_lab(self, namespace: str, *, resource_version=None, uid=None):
+        self.delete_namespace(namespace, resource_version=resource_version, uid=uid)

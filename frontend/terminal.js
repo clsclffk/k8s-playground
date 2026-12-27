@@ -4,7 +4,43 @@ let namespace;
 let retryTimer;
 const labController = new AbortController();
 
-const status = document.getElementById("status");
+const statusElement = document.getElementById("status");
+const colors = {
+    gray: "#a3a3a3",
+    green: "#86efac",
+    yellow: "#facc15",
+    red: "#f87171"
+};
+
+const messages = {
+    preparing: ["Preparing your environment...", colors.gray],
+    ready: ["Your environment is ready.", colors.green],
+    duplicate: [
+        "You already have an active session in another tab. Please end it before starting a new one.",
+        colors.yellow
+    ],
+    unavailable: ["No environments are available right now. Retrying in 5 seconds...", colors.yellow],
+    invalid: ["Unable to verify your session. Please refresh the page.", colors.red],
+    error: ["Something went wrong. Please try again later.", colors.red],
+    // 현재 서버는 만료 여부를 전송하지 않으므로 연결 종료만으로 만료를 판단하지 않는다.
+    expired: ["Your session has expired. Please start a new session.", colors.yellow],
+    ended: ["Your session has ended.", colors.gray],
+    disconnected: ["Connection lost. Please refresh the page.", colors.red]
+};
+
+let currentStatus;
+function showStatus(state) {
+    if (currentStatus === "ended" || currentStatus === "expired") return;
+
+    currentStatus = state;
+    const [message, color] = messages[state];
+    statusElement.textContent = message;
+    statusElement.style.color = color;
+}
+
+function reportDisconnect() {
+    if (!labController.signal.aborted) showStatus("disconnected");
+}
 
 const terminals = {};
 const sockets = {};
@@ -62,10 +98,12 @@ function connectTerminal(node) {
     };
 
     socket.onclose = () => {
+        reportDisconnect();
         terminals[node].writeln("\r\n[Disconnected]");
     };
 
     socket.onerror = () => {
+        reportDisconnect();
         terminals[node].writeln("\r\n[Connection error]");
     };
 }
@@ -81,31 +119,35 @@ async function createLab() {
             signal
         });
 
+        if (signal.aborted) return;
+
         // 할당 가능한 환경이 없으면 응답을 모두 받은 후 5초 뒤 재요청
         if (response.status === 503) {
             await response.text();
             if (signal.aborted) return;
 
-            status.textContent = "실습 환경을 준비 중입니다.";
+            showStatus("unavailable");
             retryTimer = setTimeout(createLab, 5000);
             return;
         }
 
         if (response.status !== 201) {
-            throw new Error(`HTTP ${response.status}`);
+            const errors = { 400: "invalid", 409: "duplicate" };
+            showStatus(errors[response.status] ?? "error");
+            return;
         }
 
         const result = await response.json();
         if (signal.aborted) return;
 
-        if (result.status !== "ready") {
-            throw new Error("Lab is not ready");
+        if (result.status !== "ready" || !result.namespace) {
+            showStatus("error");
+            return;
         }
 
         namespace = result.namespace;
 
-        status.textContent = "Your environment is ready.";
-        status.style.color = "#86efac";
+        showStatus("ready");
 
         // Master와 Worker 터미널 자동 연결
         connectTerminal("master");
@@ -113,13 +155,8 @@ async function createLab() {
 
         terminals.master.focus();
 
-    } catch (error) {
-        if (signal.aborted) return;
-
-        status.textContent =
-            `Failed to prepare environment: ${error.message}`;
-
-        status.style.color = "#f87171";
+    } catch {
+        if (!signal.aborted) showStatus("error");
     }
 }
 
@@ -156,6 +193,8 @@ window.addEventListener("pagehide", () => {
         fetch(`/labs/${namespace}`, {
             method: "DELETE",
             keepalive: true
+        }).then(response => {
+            if (response.status === 202) showStatus("ended");
         }).catch(() => {});
     }
 
@@ -166,5 +205,5 @@ window.addEventListener("pagehide", () => {
 
 
 // 페이지 접속 시 자동 실행
-status.textContent = "Preparing your Kubernetes environment...";
+showStatus("preparing");
 createLab();

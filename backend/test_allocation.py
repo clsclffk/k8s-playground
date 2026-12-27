@@ -6,6 +6,8 @@ from threading import Barrier, Lock
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from uuid import uuid4
+
 from fastapi import HTTPException
 from kubernetes.client import V1Namespace, V1ObjectMeta
 from kubernetes.client.exceptions import ApiException
@@ -17,6 +19,11 @@ from lab_manager import LabManager
 
 class AllocationTests(TestCase):
     def setUp(self):
+        self.sessions = self.enterContext(patch.object(main, "session_manager"))
+        self.sessions.reserve_session.return_value = True
+        self.sessions.activate_session.return_value = True
+        self.browser_id = uuid4()
+        self.request = Mock(cookies={"browser_id": str(self.browser_id)})
         self.manager = LabManager.__new__(LabManager)
         self.api = self.manager.core_api = Mock()
         self.manager.custom_api = Mock()
@@ -25,12 +32,15 @@ class AllocationTests(TestCase):
         self.enterContext(patch.object(warm_pool, "WARM_POOL_ENABLED", True))
 
         self.metadata = V1ObjectMeta(
-            name="lab-warm-pool",
+            name="lab-warm-pool", uid="uid1",
             labels={"managed-by": "lab-manager"},
             annotations={LabManager.PHASE_ANNOTATION: "ready"},
             resource_version="42",
         )
-        self.api.list_namespace.return_value.items = [V1Namespace(metadata=self.metadata)]
+        ns = V1Namespace(metadata=self.metadata)
+        self.api.list_namespace.return_value.items = [ns]
+        self.api.patch_namespace.return_value = ns
+        self.api.read_namespace.return_value = ns
 
         def get_vm(*, name, **kwargs):
             ip = "10.0.0.1" if name == LabManager.MASTER_NAME else "10.0.0.2"
@@ -45,10 +55,13 @@ class AllocationTests(TestCase):
     def test_allocate_with_deadlines(self):
         with patch("lab_manager.datetime") as clock:
             clock.now.return_value = datetime(2026, 1, 1, tzinfo=timezone.utc)
-            result = main.create_lab()
+            result = main.create_lab(self.request)
 
+        self.sessions.reserve_session.assert_called_once_with(self.browser_id)
+        self.sessions.activate_session.assert_called_once_with(self.browser_id, "lab-warm-pool", "uid1")
+        self.sessions.release_session.assert_not_called()
         self.assertEqual(result, {
-            "namespace": "lab-warm-pool",
+            "namespace": "lab-warm-pool.uid1",
             "master_ip": "10.0.0.1",
             "worker_ip": "10.0.0.2",
             "status": "ready",
@@ -66,10 +79,62 @@ class AllocationTests(TestCase):
             }},
         )
 
+    def test_invalid_cookie(self):
+        for cookies in ({}, {"browser_id": "invalid"}):
+            with self.assertRaises(HTTPException) as error:
+                main.create_lab(Mock(cookies=cookies))
+            self.assertEqual(error.exception.status_code, 400)
+        self.sessions.reserve_session.assert_not_called()
+        main.LabManager.assert_not_called()
+
+    def test_duplicate(self):
+        self.sessions.reserve_session.return_value = False
+        with self.assertRaises(HTTPException) as error:
+            main.create_lab(self.request)
+        self.assertEqual(error.exception.status_code, 409)
+        main.LabManager.assert_not_called()
+        self.sessions.release_session.assert_not_called()
+
+    def test_reservation_error(self):
+        self.sessions.reserve_session.side_effect = RuntimeError()
+        with self.assertLogs("main"), self.assertRaises(HTTPException) as error:
+            main.create_lab(self.request)
+        self.assertEqual(error.exception.status_code, 500)
+        self.sessions.release_session.assert_not_called()
+
+    def test_activation_failed(self):
+        self.sessions.activate_session.return_value = False
+        with self.assertRaises(HTTPException) as error:
+            main.create_lab(self.request)
+        self.assertEqual(error.exception.status_code, 500)
+        self.sessions.release_session.assert_called_once_with(self.browser_id)
+
+        self.assertEqual(self.api.delete_namespace.call_args.kwargs["body"].preconditions.uid, "uid1")
+
+    def test_activation_exception_after_reuse(self):
+        self.sessions.activate_session.side_effect = RuntimeError()
+        self.api.read_namespace.return_value = V1Namespace(
+            metadata=V1ObjectMeta(uid="uid2", labels={"managed-by": "lab-manager"})
+        )
+        with self.assertLogs("main"), self.assertRaises(HTTPException) as error:
+            main.create_lab(self.request)
+        self.assertEqual(error.exception.status_code, 500)
+        self.api.delete_namespace.assert_not_called()
+        self.sessions.release_session.assert_called_once_with(self.browser_id)
+
+    def test_release_error_preserves_unavailable(self):
+        self.api.list_namespace.return_value.items = []
+        self.sessions.release_session.side_effect = RuntimeError()
+        with self.assertLogs("main"):
+            self.assert_unavailable()
+
     def assert_unavailable(self):
         with self.assertRaises(HTTPException) as error:
-            main.create_lab()
+            main.create_lab(self.request)
         self.assertEqual(error.exception.status_code, 503)
+        self.assertEqual(error.exception.detail, "No ready lab available")
+        self.sessions.release_session.assert_called_with(self.browser_id)
+        self.sessions.activate_session.assert_not_called()
 
     def test_no_ready_lab(self):
         for phase in ("creating", "active"):
@@ -110,10 +175,11 @@ class AllocationTests(TestCase):
                 if body["metadata"]["resourceVersion"] != version:
                     raise ApiException(status=409)
                 version = "43"
+                return V1Namespace(metadata=self.metadata)
 
         def request():
             try:
-                return main.create_lab()["namespace"]
+                return main.create_lab(Mock(cookies={"browser_id": str(uuid4())}))["namespace"]
             except HTTPException as error:
                 return error.status_code
 
@@ -121,4 +187,4 @@ class AllocationTests(TestCase):
         with ThreadPoolExecutor(max_workers=2) as executor:
             requests = [executor.submit(request) for _ in range(2)]
             results = [future.result() for future in requests]
-        self.assertCountEqual(results, ["lab-warm-pool", 503])
+        self.assertCountEqual(results, ["lab-warm-pool.uid1", 503])

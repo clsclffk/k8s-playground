@@ -37,6 +37,9 @@ def lab(name, expiry="2000-01-01T00:00:00Z", deleting=False):
 class CleanupTests(IsolatedAsyncioTestCase):
     def setUp(self):
         # 실제 Kubernetes 클러스터에 접속하지 않도록 초기화 과정 생략
+        self.sessions = self.enterContext(patch.object(cleanup, "session_manager"))
+        self.sessions.active_sessions.return_value = []
+        self.release = self.enterContext(patch.object(terminal.session_manager, "release_session_by_namespace"))
         self.manager = LabManager.__new__(LabManager)
         self.api = self.manager.core_api = Mock()
 
@@ -78,6 +81,25 @@ class CleanupTests(IsolatedAsyncioTestCase):
             (conditions.uid, conditions.resource_version), ("failed", "42")
         )
 
+        self.assertEqual(self.release.call_count, 2)
+        self.release.assert_any_call("expired", "expired")
+
+    async def test_retry_session_cleanup_after_reuse(self):
+        self.sessions.active_sessions.return_value = [("pool", "old"), ("live", "live")]
+        self.api.list_namespace.return_value.items = [lab("pool", None), lab("live", None)]
+        await cleanup.cleanup_expired_labs(self.manager)
+        self.sessions.release_session_by_namespace.assert_called_once_with("pool", "old")
+        self.api.delete_namespace.assert_not_called()
+
+    async def test_legacy_session_cleanup(self):
+        self.sessions.active_sessions.return_value = [("pool", None), ("live", None)]
+        pool = lab("pool")
+        pool.metadata.annotations[LabManager.PHASE_ANNOTATION] = "ready"
+        self.api.list_namespace.return_value.items = [pool, lab("live", None)]
+        await cleanup.cleanup_expired_labs(self.manager)
+        self.sessions.release_session_by_namespace.assert_called_once_with("pool", None)
+        self.api.delete_namespace.assert_not_called()
+
     async def test_creation_and_first_connection_deadlines(self):
         now = datetime.now(timezone.utc)
         # 생성 중인 환경과 생성 제한 시간을 넘긴 환경
@@ -112,7 +134,7 @@ class CleanupTests(IsolatedAsyncioTestCase):
         }.get
         # 최초 연결 대기 시간이 지나도 연결 중이면 유지, 실습 시간이 끝나면 삭제
         active = {"connecting": {"a": "master"}, "ttl": {"b": "worker"}}
-        with patch.dict(terminal.active_connections, active):
+        with patch.dict(terminal.active_connections, {(n, n): v for n, v in active.items()}):
             await cleanup.cleanup_expired_labs(self.manager)
         calls = self.api.delete_namespace.call_args_list
         self.assertEqual(
@@ -129,7 +151,7 @@ class CleanupTests(IsolatedAsyncioTestCase):
         # 이전 만료 시간이 남아 있어도 할당 대기 중이면 자동 삭제하지 않음
         await cleanup.cleanup_expired_labs(self.manager)
         self.api.delete_namespace.assert_not_called()
-        await terminal.request_lab_deletion(self.manager, "waiting")
+        await terminal.request_lab_deletion(self.manager, "waiting", uid="waiting")
         self.api.delete_namespace.assert_called_once()
 
     def test_lab_phases(self):

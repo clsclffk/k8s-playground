@@ -12,6 +12,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
+import session_manager
 from lab_manager import LabManager
 from terminal import request_lab_deletion
 
@@ -39,7 +40,27 @@ async def cleanup_expired_labs(manager: LabManager):
     """회수 대상 실습 환경 확인 및 삭제"""
 
     # 다른 요청이 막히지 않도록 별도 스레드에서 Namespace 목록 조회
+    # DB를 먼저 조회해야 스캔 도중 새로 활성화된 세션을 회수하지 않는다.
+    try:
+        sessions = await asyncio.to_thread(session_manager.active_sessions)
+    except Exception:
+        logger.exception("Failed to list active sessions")
+        sessions = []
     namespaces = await asyncio.to_thread(manager.list_lab_metadata)
+    # 삭제 요청 후 DB 장애가 발생한 경우 다음 주기에 다시 정리한다.
+    live = {(m.name, m.uid) for m in namespaces if not m.deletion_timestamp}
+    # UID 도입 전 세션은 같은 이름의 활성 실습이 끝난 뒤에만 회수한다.
+    live.update(
+        (m.name, None) for m in namespaces if manager.lab_phase_from_metadata(m) == "active"
+    )
+    for namespace, uid in sessions:
+        if (namespace, uid) not in live:
+            try:
+                await asyncio.to_thread(
+                    session_manager.release_session_by_namespace, namespace, uid
+                )
+            except Exception:
+                logger.exception("Failed to release stale session %s", namespace)
     now = datetime.now(timezone.utc)
 
     for metadata in namespaces:
@@ -81,6 +102,7 @@ async def cleanup_expired_labs(manager: LabManager):
             await request_lab_deletion(
                 manager,
                 metadata.name,
+                uid=metadata.uid,
                 resource_version=metadata.resource_version,
                 require_idle=require_idle,
             )

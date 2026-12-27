@@ -14,17 +14,19 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+import session_manager
 from lab_manager import LabManager
+from warm_pool import WARM_POOL_NAMESPACE
 
 
 router = APIRouter()
 
 # 현재 프로세스의 Namespace별 연결 ID와 대상 노드
-active_connections: dict[str, dict[UUID, str]] = {}
+active_connections: dict[tuple[str, str], dict[UUID, str]] = {}
 
 
 INITIAL_CONNECT_GRACE = 3
-_ready_nodes: dict[str, set[str]] = {}
+_ready_nodes: dict[tuple[str, str], set[str]] = {}
 _locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
@@ -32,57 +34,75 @@ def _lab_lock(namespace: str):
     return _locks.setdefault(namespace, asyncio.Lock())
 
 
+def owned_lab(manager, reference, cookies):
+    """브라우저와 할당 당시의 Namespace UID가 모두 일치하는지 확인한다."""
+    try:
+        browser_id = UUID(cookies.get("browser_id", ""))
+    except ValueError:
+        return None
+    namespace, _, expected_uid = reference.partition(".")
+    if namespace == WARM_POOL_NAMESPACE and not expected_uid:
+        return None
+    metadata = manager.get_lab_metadata(namespace)
+    if not metadata or not metadata.uid or (expected_uid and expected_uid != metadata.uid):
+        return None
+    if manager.lab_phase_from_metadata(metadata) != "active":
+        return None
+    if not session_manager.owns_session(browser_id, namespace, metadata.uid):
+        return None
+    return namespace, metadata.uid
+
+
 async def request_lab_deletion(
     manager,
     namespace,
     *,
+    uid,
     expected_connections=None,
     resource_version=None,
     require_idle=False,
 ):
-    # 새로운 연결이 들어오는 도중 실습 환경이 삭제되지 않도록 보호
+    if not uid:
+        raise ValueError("Missing namespace UID")
+    key = (namespace, uid)
     async with _lab_lock(namespace):
-        if require_idle and active_connections.get(namespace):
+        if require_idle and active_connections.get(key):
             return False
         if expected_connections is not None and (
-            active_connections.get(namespace) is not expected_connections
+            active_connections.get(key) is not expected_connections
             or expected_connections
-            or namespace not in _ready_nodes
+            or key not in _ready_nodes
         ):
             return False
 
-        phase = await asyncio.to_thread(manager.get_lab_phase, namespace)
-        if phase in ("creating", "ready", "active"):
-            options = (
-                {}
-                if resource_version is None
-                else {"resource_version": resource_version}
-            )
-            await asyncio.to_thread(manager.delete_lab, namespace, **options)
-        _ready_nodes.pop(namespace, None)
-        return phase is not None
+        await asyncio.to_thread(
+            manager.delete_lab, namespace, uid=uid, resource_version=resource_version
+        )
+        _ready_nodes.pop(key, None)
+        await asyncio.to_thread(session_manager.release_session_by_namespace, namespace, uid)
+        return True
 
 
-async def _disconnect(manager, namespace, connection_id):
-    connections = active_connections[namespace]
+async def _disconnect(manager, key, connection_id):
+    namespace, uid = key
+    connections = active_connections[key]
     del connections[connection_id]
     if connections:
         return
 
     try:
-        ready = _ready_nodes.get(namespace)
+        ready = _ready_nodes.get(key)
         if not ready:
             return
         if len(ready) == 1:
-            # 첫 번째 터미널이 먼저 끊어진 경우 두 번째 터미널 연결을 위해 3초 대기
             await asyncio.sleep(INITIAL_CONNECT_GRACE)
-        await request_lab_deletion(manager, namespace, expected_connections=connections)
+        await request_lab_deletion(manager, namespace, uid=uid, expected_connections=connections)
     except Exception:
         logging.exception("Failed to delete disconnected lab %s", namespace)
     finally:
-        if active_connections.get(namespace) is connections and not connections:
-            active_connections.pop(namespace)
-            _ready_nodes.pop(namespace, None)
+        if active_connections.get(key) is connections and not connections:
+            active_connections.pop(key)
+            _ready_nodes.pop(key, None)
 
 
 @router.websocket("/ws/{namespace}/{node}")
@@ -105,16 +125,18 @@ async def terminal(websocket: WebSocket, namespace: str, node: str):
             await websocket.close(code=1008)
             return
 
+        reference = namespace
+        namespace = reference.partition(".")[0]
         async with _lab_lock(namespace):
-            phase = await asyncio.to_thread(manager.get_lab_phase, namespace)
-            if phase != "active":
+            key = await asyncio.to_thread(owned_lab, manager, reference, websocket.cookies)
+            if not key:
                 await websocket.close(code=1008)
                 return
 
             connection_id = uuid4()
-            if not active_connections.get(namespace):
-                active_connections[namespace] = {}
-            active_connections[namespace][connection_id] = node
+            if not active_connections.get(key):
+                active_connections[key] = {}
+            active_connections[key][connection_id] = node
 
         # VM 상태 및 IP 조회
         ip = await asyncio.to_thread(manager.wait_for_vm, namespace, node_map[node])
@@ -128,9 +150,14 @@ async def terminal(websocket: WebSocket, namespace: str, node: str):
         )
 
         async with _lab_lock(namespace):
-            if namespace not in _ready_nodes:
-                await asyncio.to_thread(manager.mark_connected, namespace)
-            _ready_nodes.setdefault(namespace, set()).add(node)
+            if key not in _ready_nodes:
+                metadata = await asyncio.to_thread(manager.get_lab_metadata, namespace)
+                if not metadata or metadata.uid != key[1] or metadata.deletion_timestamp:
+                    return
+                await asyncio.to_thread(
+                    manager.mark_connected, namespace, resource_version=metadata.resource_version
+                )
+            _ready_nodes.setdefault(key, set()).add(node)
 
         # 브라우저 → 실습용 VM
         async def receive_input():
@@ -181,7 +208,7 @@ async def terminal(websocket: WebSocket, namespace: str, node: str):
             await _close_terminal(websocket, channel, ssh, tasks)
         finally:
             if connection_id is not None:
-                await _disconnect(manager, namespace, connection_id)
+                await _disconnect(manager, key, connection_id)
 
 
 async def _close_terminal(websocket, channel, ssh, tasks):

@@ -31,7 +31,7 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
             patch.object(main, "LabManager") as factory,
         ):
             async with main.lifespan(main.app):
-                main.create_lab()
+                main._allocate_lab()
             factory.return_value.create_lab.assert_called_once()
             self.manager.list_namespaces.assert_not_called()
 
@@ -57,7 +57,7 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
                     self.assertEqual(main.health(), {"status": "ok"})
                     factory.return_value.allocate_lab.return_value = None
                     with self.assertRaises(HTTPException) as error:
-                        main.create_lab()
+                        main._allocate_lab()
                     self.assertEqual(error.exception.status_code, 503)
                     factory.return_value.create_lab.assert_not_called()
                 finally:

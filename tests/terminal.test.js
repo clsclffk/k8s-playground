@@ -14,7 +14,7 @@ function openPage() {
     const timers = new Map();
     const events = {};
 
-    runInNewContext(script, {
+    const showStatus = runInNewContext(script + "\nshowStatus;", {
         AbortController,
         location: { protocol: "https:", host: "example.test" },
         document: { getElementById: () => status, querySelectorAll: () => [] },
@@ -23,6 +23,7 @@ function openPage() {
             open() {}
             onData() {}
             focus() {}
+            writeln() {}
         },
         WebSocket: class {
             constructor(url) {
@@ -50,7 +51,12 @@ function openPage() {
         fn();
     }
 
-    return { status, requests, sockets, timers, retry, hide: events.pagehide };
+    return { showStatus, status, requests, sockets, timers, retry, hide: events.pagehide };
+}
+
+function assertStatus(page, message, color) {
+    assert.equal(page.status.textContent, message);
+    assert.equal(page.status.style.color, color);
 }
 
 const ready = () => new Response(JSON.stringify({
@@ -71,7 +77,7 @@ test("503 응답 완료 후 한 번씩 재시도하고 할당 성공 시 중단"
         assert.equal(page.timers.size, 0);
         finish();
         await flush();
-        assert.equal(page.status.textContent, "실습 환경을 준비 중입니다.");
+        assertStatus(page, "No environments are available right now. Retrying in 5 seconds...", "#facc15");
         assert.equal(page.sockets.length, 0);
         page.retry();
     }
@@ -88,6 +94,7 @@ test("첫 요청 성공 및 페이지 종료 시 기존 삭제와 연결 종료 
     const page = openPage();
     page.requests[0].resolve(ready());
     await flush();
+    assertStatus(page, "Your environment is ready.", "#86efac");
     assert.equal(page.sockets.length, 2);
     page.hide();
     assert.ok(page.sockets.every(s => s.closed));
@@ -100,7 +107,7 @@ test("503 이외의 오류는 재시도하지 않음", async () => {
     const page = openPage();
     page.requests[0].resolve(new Response(null, { status: 500 }));
     await flush();
-    assert.equal(page.status.textContent, "Failed to prepare environment: HTTP 500");
+    assertStatus(page, "Something went wrong. Please try again later.", "#f87171");
     assert.equal(page.timers.size, 0);
 });
 
@@ -123,4 +130,61 @@ test("페이지 종료 시 요청 중단 및 늦게 도착한 응답 무시", as
         assert.equal(page.sockets.length, 0);
         assert.equal(page.timers.size, 0);
     }
+});
+
+test("409로 거절된 탭을 닫아도 기존 실습에 삭제 요청을 보내지 않음", async () => {
+    const page = openPage();
+    page.requests[0].resolve(new Response(null, { status: 409 }));
+    await flush();
+    assertStatus(page,
+        "You already have an active session in another tab. Please end it before starting a new one.",
+        "#facc15");
+    assert.equal(page.timers.size, 0);
+    page.hide();
+    assert.equal(page.requests.length, 1);
+    assert.equal(page.sockets.length, 0);
+    assert.equal(page.timers.size, 0);
+});
+
+test("준비 중 표시 및 쿠키 오류", async () => {
+    const page = openPage();
+    assertStatus(page, "Preparing your environment...", "#a3a3a3");
+    page.requests[0].resolve(new Response(null, { status: 400 }));
+    await flush();
+    assertStatus(page, "Unable to verify your session. Please refresh the page.", "#f87171");
+    assert.equal(page.timers.size, 0);
+    assert.equal(page.sockets.length, 0);
+});
+
+test("종료 사유가 없는 소켓 닫힘은 만료로 추정하지 않음", async () => {
+    const page = openPage();
+    page.requests[0].resolve(ready());
+    await flush();
+    page.sockets[0].onclose({ code: 1000 });
+    assertStatus(page, "Connection lost. Please refresh the page.", "#f87171");
+    assert.equal(page.requests.length, 1);
+    assert.equal(page.sockets[1].closed, undefined);
+});
+
+test("페이지 종료 중 소켓 이벤트는 무시하고 DELETE 접수 후 종료 표시", async () => {
+    const page = openPage();
+    page.requests[0].resolve(ready());
+    await flush();
+    page.hide();
+    page.sockets[0].onclose();
+    assertStatus(page, "Your environment is ready.", "#86efac");
+    page.requests[1].resolve(new Response(null, { status: 202 }));
+    await flush();
+    page.sockets[1].onerror();
+    assertStatus(page, "Your session has ended.", "#a3a3a3");
+});
+
+test("명시적으로 설정된 만료 안내는 소켓 오류와 종료 후에도 유지", async () => {
+    const page = openPage();
+    page.requests[0].resolve(ready());
+    await flush();
+    page.showStatus("expired");
+    page.sockets[0].onerror();
+    page.sockets[1].onclose();
+    assertStatus(page, "Your session has expired. Please start a new session.", "#facc15");
 });

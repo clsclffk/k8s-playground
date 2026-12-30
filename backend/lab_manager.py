@@ -7,17 +7,54 @@
 """
 
 import ipaddress
+import json
 import os
 import re
 import shlex
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock, Timer
 
 import paramiko
 import yaml
 from kubernetes import client, config
 from kubernetes.client.exceptions import ApiException
+
+
+class WarmPoolHealth:
+    VALID_SECONDS = 25
+
+    def __init__(self):
+        self.lock = Lock()
+        self.reset()
+
+    def reset(self):
+        with self.lock:
+            self.key = None
+            self.valid_until = 0
+            self.failures = 0
+
+    def record(self, key, healthy):
+        with self.lock:
+            if key != self.key:
+                self.key = key
+                self.failures = 0
+            if healthy:
+                self.valid_until = time.monotonic() + self.VALID_SECONDS
+                self.failures = 0
+            else:
+                self.valid_until = 0
+                self.failures += 1
+            return self.failures
+
+    def is_valid(self, key):
+        with self.lock:
+            return self.key == key and time.monotonic() < self.valid_until
+
+
+# 할당 요청과 백그라운드 검사가 같은 프로세스에서 결과를 공유
+warm_pool_health = WarmPoolHealth()
 
 
 # 사용자별 k8s 환경 구축에 필요한 속성, 메서드 정의
@@ -29,6 +66,8 @@ class LabManager:
     WORKER_NAME = "practice-worker"
     CREATION_TIMEOUT = timedelta(minutes=10)
     FIRST_CONNECTION_TIMEOUT = timedelta(minutes=10)
+    MASTER_UID_ANNOTATION = "k8s-playground.io/master-vmi-uid"
+    WORKER_UID_ANNOTATION = "k8s-playground.io/worker-vmi-uid"
     PHASE_ANNOTATION = "k8s-playground.io/phase"
     CREATING_ANNOTATION = "k8s-playground.io/creating"
     CONNECT_BY_ANNOTATION = "k8s-playground.io/connect-by"
@@ -84,8 +123,9 @@ class LabManager:
         print(f"Namespace created: {namespace}")
 
     # 사용자 할당 대기 중에는 실습 및 최초 연결 제한 시간을 적용하지 않음
-    def mark_lab_ready(self, namespace: str):
+    def mark_lab_ready(self, namespace: str, vmi_uids):
         annotations = {
+            **vmi_uids,
             self.PHASE_ANNOTATION: "ready",
             self.CREATING_ANNOTATION: None,
             self.EXPIRY_ANNOTATION: None,
@@ -95,7 +135,7 @@ class LabManager:
             name=namespace, body={"metadata": {"annotations": annotations}}
         )
 
-    def record_lab_expiry(self, namespace: str, *, resource_version=None):
+    def record_lab_expiry(self, namespace: str, *, resource_version=None, vmi_uids=None):
         assigned_at = datetime.now(timezone.utc)
         annotations = {
             self.CREATING_ANNOTATION: None,
@@ -107,6 +147,8 @@ class LabManager:
             .isoformat()
             .replace("+00:00", "Z"),
         }
+        if vmi_uids:
+            annotations.update(vmi_uids)
         metadata = {"annotations": annotations}
         if resource_version is not None:
             metadata["resourceVersion"] = resource_version
@@ -270,6 +312,7 @@ class LabManager:
 
             return {
                 "name": vm_name,
+                "uid": vmi.get("metadata", {}).get("uid"),
                 "phase": status.get("phase"),
                 "interfaces": status.get("interfaces", []),
             }
@@ -295,7 +338,7 @@ class LabManager:
         return None
 
     # vm의 IP 주소 할당될 때까지 대기
-    def wait_for_vm(self, namespace: str, vm_name: str, timeout=300):
+    def wait_for_vm(self, namespace: str, vm_name: str, timeout=300, *, with_uid=False):
 
         deadline = time.monotonic() + timeout
 
@@ -308,6 +351,10 @@ class LabManager:
             ip = self._running_vm_ip(status)
             if ip:
                 print(f"VM running: {vm_name}, {ip}")
+                if with_uid:
+                    if not status.get("uid"):
+                        raise RuntimeError(f"Missing VMI UID: {vm_name}")
+                    return ip, status["uid"]
                 return ip
 
             time.sleep(5)
@@ -338,9 +385,9 @@ class LabManager:
                     key_filename=str(self.ssh_key_path),
                     look_for_keys=False,
                     allow_agent=False,
-                    timeout=5,
-                    banner_timeout=10,
-                    auth_timeout=10,
+                    timeout=min(5, timeout),
+                    banner_timeout=min(10, timeout),
+                    auth_timeout=min(10, timeout),
                 )
 
                 print(f"SSH connected: {ip}")
@@ -348,7 +395,7 @@ class LabManager:
 
             except (paramiko.SSHException, OSError):
                 ssh.close()
-                time.sleep(5)
+                time.sleep(max(0, min(5, deadline - time.monotonic())))
 
         raise TimeoutError(f"SSH connection timeout: {ip}")
 
@@ -594,6 +641,43 @@ class LabManager:
     # 실습 환경 할당 및 생성
     # ========================================
 
+    def check_vmi_uids(self, metadata, status):
+        """두 VMI를 모두 확인한 경우에만 일치 여부를 반환"""
+        master_uid = status["master"].get("uid")
+        worker_uid = status["worker"].get("uid")
+        if not master_uid or not worker_uid:
+            return None
+
+        annotations = metadata.annotations or {}
+        return (
+            annotations.get(self.MASTER_UID_ANNOTATION) == master_uid
+            and annotations.get(self.WORKER_UID_ANNOTATION) == worker_uid
+        )
+
+    def health_key(self, metadata, status):
+        return (metadata.uid, status["master"]["uid"], status["worker"]["uid"])
+
+    def check_cluster_health(self, master_ip: str):
+        ssh = self.connect_ssh(master_ip, timeout=4)
+        # 채널 열기와 명령 요청 응답 대기도 제한
+        timer = Timer(5, ssh.close)
+        timer.start()
+        try:
+            output = self.run_command(ssh, "kubectl get nodes -o json", timeout=5)
+        finally:
+            timer.cancel()
+            ssh.close()
+
+        ready = {
+            node["metadata"]["name"]
+            for node in json.loads(output)["items"]
+            if any(
+                condition.get("type") == "Ready" and condition.get("status") == "True"
+                for condition in node.get("status", {}).get("conditions", [])
+            )
+        }
+        return {self.MASTER_NAME, self.WORKER_NAME} <= ready
+
     # 사전 생성된 실습 환경을 사용자에게 할당
     def allocate_lab(self):
         start = time.perf_counter()
@@ -607,9 +691,14 @@ class LabManager:
                 # 두 VM의 IP를 먼저 확인하여 접속할 수 없는 환경은 할당하지 않음
                 namespace = metadata.name
                 status = self.get_lab_status(namespace)
+                if not self.check_vmi_uids(metadata, status):
+                    continue
                 master_ip = self._running_vm_ip(status["master"])
                 worker_ip = self._running_vm_ip(status["worker"])
                 if not master_ip or not worker_ip:
+                    continue
+
+                if not warm_pool_health.is_valid(self.health_key(metadata, status)):
                     continue
 
                 # ready 조회 시점과 동일한 버전일 때만 상태와 시간 제한을 함께 변경
@@ -673,8 +762,12 @@ class LabManager:
 
             # 3. VM 실행 상태 및 IP 확인
             start = time.perf_counter()
-            master_ip = self.wait_for_vm(namespace, self.MASTER_NAME)
-            worker_ip = self.wait_for_vm(namespace, self.WORKER_NAME)
+            master_ip, master_uid = self.wait_for_vm(
+                namespace, self.MASTER_NAME, with_uid=True
+            )
+            worker_ip, worker_uid = self.wait_for_vm(
+                namespace, self.WORKER_NAME, with_uid=True
+            )
             log_duration("VM startup", start)
 
             # 4. SSH 접속
@@ -719,11 +812,16 @@ class LabManager:
             nodes = self.run_command(master_ssh, "kubectl get nodes -o wide")
             log_duration("Node Ready check", start)
 
+            # SSH로 구성한 인스턴스의 UID를 상태 전환과 함께 저장
+            vmi_uids = {
+                self.MASTER_UID_ANNOTATION: master_uid,
+                self.WORKER_UID_ANNOTATION: worker_uid,
+            }
             # 사전 생성한 환경은 사용자 할당 전까지 ready 상태로 대기
             if prewarm:
-                self.mark_lab_ready(namespace)
+                self.mark_lab_ready(namespace, vmi_uids)
             else:
-                uid = self.record_lab_expiry(namespace)
+                uid = self.record_lab_expiry(namespace, vmi_uids=vmi_uids)
             print(nodes)
             print(f"Lab environment ready: {namespace}")
 

@@ -1,5 +1,6 @@
 """Warm Pool 실습 환경 할당 및 동시 요청 테스트"""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from threading import Barrier, Lock
@@ -34,7 +35,11 @@ class AllocationTests(TestCase):
         self.metadata = V1ObjectMeta(
             name="lab-warm-pool", uid="uid1",
             labels={"managed-by": "lab-manager"},
-            annotations={LabManager.PHASE_ANNOTATION: "ready"},
+            annotations={
+                LabManager.PHASE_ANNOTATION: "ready",
+                LabManager.MASTER_UID_ANNOTATION: LabManager.MASTER_NAME,
+                LabManager.WORKER_UID_ANNOTATION: LabManager.WORKER_NAME,
+            },
             resource_version="42",
         )
         ns = V1Namespace(metadata=self.metadata)
@@ -44,10 +49,28 @@ class AllocationTests(TestCase):
 
         def get_vm(*, name, **kwargs):
             ip = "10.0.0.1" if name == LabManager.MASTER_NAME else "10.0.0.2"
-            return {"status": {"phase": "Running", "interfaces": [{"ipAddress": ip}]}}
+            return {
+                "metadata": {"uid": name},
+                "status": {"phase": "Running", "interfaces": [{"ipAddress": ip}]},
+            }
 
         self.vm = self.manager.custom_api.get_namespaced_custom_object
         self.vm.side_effect = get_vm
+        self.manager.check_cluster_health = Mock(return_value=True)
+        self.addCleanup(warm_pool.warm_pool_health.reset)
+        warm_pool.warm_pool_health.record(
+            (self.metadata.uid, LabManager.MASTER_NAME, LabManager.WORKER_NAME), True
+        )
+
+    def test_failed_health_blocks_allocation_and_recycles_after_three_failures(self):
+        self.manager.check_cluster_health.return_value = False
+        with self.assertLogs("warm_pool", level="WARNING"):
+            for _ in range(2):
+                self.scan_pool()
+                self.assert_unavailable()
+                self.api.delete_namespace.assert_not_called()
+            self.scan_pool()
+        self.api.delete_namespace.assert_called_once()
 
     def tearDown(self):
         self.manager.create_lab.assert_not_called()
@@ -152,6 +175,54 @@ class AllocationTests(TestCase):
         self.metadata.resource_version = None
         self.assert_unavailable()
         self.api.patch_namespace.assert_not_called()
+
+    def scan_pool(self):
+        with patch.object(warm_pool, "LabManager", return_value=self.manager):
+            asyncio.run(warm_pool.prepare_warm_pool())
+
+    def test_stale_or_missing_uid_blocks_allocation_and_recycles(self):
+        for key in (LabManager.MASTER_UID_ANNOTATION, LabManager.WORKER_UID_ANNOTATION):
+            for value in ("old", None):
+                with self.subTest(key=key, value=value):
+                    original = self.metadata.annotations.pop(key)
+                    if value:
+                        self.metadata.annotations[key] = value
+                    self.assert_unavailable()
+                    self.api.patch_namespace.assert_not_called()
+                    self.scan_pool()
+                    self.api.delete_namespace.assert_called_once()
+                    conditions = self.api.delete_namespace.call_args.kwargs["body"].preconditions
+                    self.assertEqual((conditions.uid, conditions.resource_version), ("uid1", "42"))
+                    self.api.delete_namespace.reset_mock()
+                    self.metadata.annotations[key] = original
+
+    def test_scan_keeps_active_creating_and_matching_ready(self):
+        for phase in ("active", "creating"):
+            self.metadata.annotations[LabManager.PHASE_ANNOTATION] = phase
+            self.scan_pool()
+        self.vm.assert_not_called()
+        self.metadata.annotations[LabManager.PHASE_ANNOTATION] = "ready"
+        self.scan_pool()
+        self.assertEqual(self.vm.call_count, 2)
+        self.api.delete_namespace.assert_not_called()
+
+    def test_scan_retries_incomplete_lookup_even_with_missing_annotation(self):
+        del self.metadata.annotations[LabManager.MASTER_UID_ANNOTATION]
+        self.vm.side_effect = [{"metadata": {"uid": "new"}}, ApiException(status=404)]
+        self.scan_pool()
+        self.vm.side_effect = ApiException(status=503)
+        with self.assertLogs("warm_pool", level="ERROR"):
+            self.scan_pool()
+        self.api.delete_namespace.assert_not_called()
+
+    def test_scan_conflict_does_not_retry_unconditional_delete(self):
+        del self.metadata.annotations[LabManager.WORKER_UID_ANNOTATION]
+        self.api.delete_namespace.side_effect = ApiException(status=409)
+        with self.assertLogs("warm_pool", level="ERROR"):
+            self.scan_pool()
+        self.metadata.annotations[LabManager.PHASE_ANNOTATION] = "active"
+        self.scan_pool()
+        self.api.delete_namespace.assert_called_once()
 
     def test_missing_vm_keeps_ready(self):
         self.vm.side_effect = ApiException(status=404)

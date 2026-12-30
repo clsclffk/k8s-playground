@@ -175,11 +175,16 @@ class CleanupTests(IsolatedAsyncioTestCase):
         metadata = self.api.create_namespace.call_args.kwargs["body"].metadata
         self.assertEqual(metadata.annotations[LabManager.PHASE_ANNOTATION], "creating")
 
-        self.manager.mark_lab_ready("lab-test")
+        self.manager.mark_lab_ready("lab-test", {
+            LabManager.MASTER_UID_ANNOTATION: "master-id",
+            LabManager.WORKER_UID_ANNOTATION: "worker-id",
+        })
         ready = self.api.patch_namespace.call_args.kwargs["body"]["metadata"][
             "annotations"
         ]
         self.assertEqual(ready[LabManager.PHASE_ANNOTATION], "ready")
+        self.assertEqual(ready[LabManager.MASTER_UID_ANNOTATION], "master-id")
+        self.assertEqual(ready[LabManager.WORKER_UID_ANNOTATION], "worker-id")
         self.assertIsNone(ready[LabManager.EXPIRY_ANNOTATION])
         self.assertIsNone(ready[LabManager.CONNECT_BY_ANNOTATION])
 

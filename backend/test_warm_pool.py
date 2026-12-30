@@ -22,7 +22,7 @@ from lab_manager import LabManager
 class WarmPoolTests(IsolatedAsyncioTestCase):
     def setUp(self):
         self.manager = self.enterContext(patch.object(warm_pool, "LabManager")).return_value
-        self.manager.list_namespaces.return_value = []
+        self.manager.list_lab_metadata.return_value = []
         self.enterContext(patch.object(main, "cleanup_loop"))
 
     async def test_disabled_keeps_user_creation(self):
@@ -33,7 +33,7 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
             async with main.lifespan(main.app):
                 main._allocate_lab()
             factory.return_value.create_lab.assert_called_once()
-            self.manager.list_namespaces.assert_not_called()
+            self.manager.list_lab_metadata.assert_not_called()
 
     async def test_startup_allows_requests_and_blocks_creation(self):
         loop = asyncio.get_running_loop()
@@ -68,12 +68,12 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
         )
 
     async def test_existing_lab_skips_creation(self):
-        self.manager.list_namespaces.return_value = ["lab-existing"]
+        self.manager.list_lab_metadata.return_value = [Mock(name="lab-existing")]
         await warm_pool.prepare_warm_pool()
         self.manager.create_lab.assert_not_called()
 
     async def test_list_failure_skips_creation(self):
-        self.manager.list_namespaces.side_effect = OSError()
+        self.manager.list_lab_metadata.side_effect = OSError()
         with self.assertLogs("warm_pool", level="ERROR"):
             await warm_pool.prepare_warm_pool()
         self.manager.create_lab.assert_not_called()
@@ -82,7 +82,7 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
         # 실제 클러스터와 SSH 연결 없이 create_lab의 상태 전환 경로 실행
         manager = LabManager.__new__(LabManager)
         warm_pool.LabManager.return_value = manager
-        manager.list_namespaces = Mock(return_value=[])
+        manager.list_lab_metadata = Mock(return_value=[])
         manager.ssh_key_path = manager.ssh_public_key_path = Mock()
         for method in (
             "create_namespace", "create_network_policy", "create_vms", "wait_for_vm",
@@ -90,6 +90,11 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
             "run_command", "mark_lab_ready", "record_lab_expiry", "delete_namespace",
         ):
             setattr(manager, method, Mock())
+        manager.wait_for_vm.return_value = ("ip", "vmi-id")
+        self.vmi_uids = {
+            LabManager.MASTER_UID_ANNOTATION: "vmi-id",
+            LabManager.WORKER_UID_ANNOTATION: "vmi-id",
+        }
         self.enterContext(patch("lab_manager.print"))
         return manager
 
@@ -98,13 +103,13 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
         await warm_pool.prepare_warm_pool()
         manager.create_vms.assert_called_once_with(warm_pool.WARM_POOL_NAMESPACE)
         manager.join_worker.assert_called_once()
-        manager.mark_lab_ready.assert_called_once_with(warm_pool.WARM_POOL_NAMESPACE)
+        manager.mark_lab_ready.assert_called_once_with(warm_pool.WARM_POOL_NAMESPACE, self.vmi_uids)
         manager.record_lab_expiry.assert_not_called()
 
     def test_user_lab_starts_deadlines(self):
         manager = self.mock_cluster()
         manager.create_lab("lab-test")
-        manager.record_lab_expiry.assert_called_once_with("lab-test")
+        manager.record_lab_expiry.assert_called_once_with("lab-test", vmi_uids=self.vmi_uids)
         manager.mark_lab_ready.assert_not_called()
 
     async def test_setup_or_ready_failure_cleans_up(self):
@@ -131,7 +136,7 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
         # 생성, 대기, 사용, 삭제 중에는 모두 같은 Namespace가 조회됨
         loop = asyncio.get_running_loop()
         stop = asyncio.Event()
-        self.manager.list_namespaces.side_effect = [["lab-existing"]] * 4 + [[]]
+        self.manager.list_lab_metadata.side_effect = [[Mock(name="lab-existing")]] * 4 + [[]]
 
         def created(namespace, *, prewarm):
             loop.call_soon_threadsafe(stop.set)
@@ -143,7 +148,7 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
         ):
             await asyncio.wait_for(warm_pool.warm_pool_loop(stop), timeout=2)
 
-        self.assertEqual(self.manager.list_namespaces.call_count, 5)
+        self.assertEqual(self.manager.list_lab_metadata.call_count, 5)
         self.manager.create_lab.assert_called_once_with(
             warm_pool.WARM_POOL_NAMESPACE, prewarm=True
         )
@@ -155,9 +160,9 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         stop = asyncio.Event()
         # 첫 생성 실패 후 Namespace가 삭제 중인 동안에는 재시도하지 않음
-        manager.list_namespaces.side_effect = [[], [warm_pool.WARM_POOL_NAMESPACE], []]
+        manager.list_lab_metadata.side_effect = [[], [Mock(deletion_timestamp=True)], []]
         manager.create_vms.side_effect = [OSError(), None]
-        manager.mark_lab_ready.side_effect = lambda name: loop.call_soon_threadsafe(stop.set)
+        manager.mark_lab_ready.side_effect = lambda name, uids: loop.call_soon_threadsafe(stop.set)
 
         with (
             patch.object(warm_pool, "CHECK_INTERVAL", 0.01),
@@ -165,10 +170,10 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
         ):
             await asyncio.wait_for(warm_pool.warm_pool_loop(stop), timeout=2)
 
-        self.assertEqual(manager.list_namespaces.call_count, 3)
+        self.assertEqual(manager.list_lab_metadata.call_count, 3)
         self.assertEqual(manager.create_namespace.call_count, 2)
         manager.delete_namespace.assert_called_once_with(warm_pool.WARM_POOL_NAMESPACE)
-        manager.mark_lab_ready.assert_called_once_with(warm_pool.WARM_POOL_NAMESPACE)
+        manager.mark_lab_ready.assert_called_once_with(warm_pool.WARM_POOL_NAMESPACE, self.vmi_uids)
 
     async def test_shutdown_waits_for_creation_without_overlap(self):
         loop = asyncio.get_running_loop()
@@ -198,7 +203,7 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
                 await asyncio.wait_for(started.wait(), timeout=1)
                 await asyncio.sleep(0.1)
                 self.assertFalse(server.done())
-                self.manager.list_namespaces.assert_called_once()
+                self.manager.list_lab_metadata.assert_called_once()
                 self.manager.create_lab.assert_called_once()
             finally:
                 finish.set()
@@ -215,6 +220,6 @@ class WarmPoolTests(IsolatedAsyncioTestCase):
             loop.call_soon_threadsafe(stop.set)
             return []
 
-        self.manager.list_namespaces.side_effect = scan
+        self.manager.list_lab_metadata.side_effect = scan
         await asyncio.wait_for(warm_pool.warm_pool_loop(stop), timeout=1)
         self.manager.create_lab.assert_not_called()
